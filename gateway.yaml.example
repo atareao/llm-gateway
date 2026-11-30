@@ -158,6 +158,10 @@ route:
 #     token_env: "OPENOBSERVE_TOKEN"
 #     # Nombre de servicio reportado como recurso OTel (opcional).
 #     service_name: "llm-gateway"
+#     # Nombre del stream destino en OpenObserve (cabecera HTTP `stream-name`).
+#     # OpenObserve lo exige para enrutar a un stream concreto; sin él, todo va al
+#     # stream `default`.
+#     stream_name: "llm-gateway"
 #     # Intervalo de exportación en ms (default 15000) y timeout por export (opcional).
 #     interval_ms: 15000
 #     # timeout_ms: 10000

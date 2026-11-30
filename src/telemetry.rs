@@ -25,6 +25,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use base64::Engine;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
 use opentelemetry_sdk::Resource;
@@ -397,16 +398,48 @@ fn signal_url(otlp: &Otlp, signal: &str) -> String {
     )
 }
 
-/// Cabeceras adicionales de la exportación: `Authorization: Basic <token>`
-/// cuando `token_env` está definido y la variable existe.
+/// Cabeceras adicionales de la exportación: `Authorization: Basic <…>` cuando
+/// `token_env` está definido y la variable existe.
+///
+/// Si [`Otlp::username`] se ha configurado, el valor se une al token como
+/// `user:token_raw` y se codifica en base64 (ESTANDARD). Si no, se usa el
+/// comportamiento heredado: el token crudo se envía tal cual tras `Basic `.
+/// Esta estrategia mantiene compatibilidad con configuraciones anteriores
+/// donde el token ya estaba pre-encoded.
+///
+/// Además, si `otlp.stream_name` está definido y es no vacío, se agrega la
+/// cabecera `stream-name` con ese valor.
 fn headers(otlp: &Otlp) -> HashMap<String, String> {
+    // 1. Leer el token desde la variable de entorno nombrada por `token_env`.
+    let token_value = otlp
+        .token_env
+        .as_ref()
+        .and_then(|var| std::env::var(var).ok())
+        .filter(|v| !v.is_empty());
+
     let mut headers = HashMap::new();
-    if let Some(var) = &otlp.token_env
-        && let Ok(token) = std::env::var(var)
-        && !token.is_empty()
-    {
-        headers.insert("authorization".to_owned(), format!("Basic {token}"));
+    match (otlp.username.as_deref(), token_value) {
+        // Ruta nueva: usuario explícito → `user:token_raw` → base64.
+        (Some(user), Some(token)) => {
+            let credential_str = format!("{user}:{token}");
+            let encoded = base64::engine::general_purpose::STANDARD.encode(credential_str);
+            headers.insert("authorization".to_owned(), format!("Basic {encoded}"));
+        }
+        // Compatibilidad heredada: sin username, token raw → `Basic <token>`.
+        (None, Some(token)) => {
+            headers.insert("authorization".to_owned(), format!("Basic {token}"));
+        }
+        _ => {}
     }
+
+    // 2. Añadir el header de stream-name si está configurado
+    if let Some(stream_name) = &otlp.stream_name {
+        let trimmed = stream_name.trim();
+        if !trimmed.is_empty() {
+            headers.insert("stream-name".to_owned(), trimmed.to_string());
+        }
+    }
+
     headers
 }
 
@@ -474,7 +507,9 @@ mod tests {
             organization: "default".to_owned(),
             protocol: Protocol::Http,
             token_env: token_env.map(str::to_owned),
+            username: None,
             service_name: None,
+            stream_name: None,
             interval_ms: None,
             timeout_ms,
             signals: Signals {
@@ -532,6 +567,41 @@ mod tests {
         );
     }
 
+    /// Scenario: `username` configurado → `user:token` codificado en base64.
+    #[test]
+    fn headers_with_username_base64_encodes_credentials() {
+        let var = "GATEWAY_TEST_OTLP_AUTH_USER_TOKEN";
+        // El password raw del backend (sin prefijo "llm:").
+        unsafe { std::env::set_var(var, "o2oi_lnj34WU2JuY") };
+        let otlp = Otlp {
+            endpoint: "http://localhost:5080".to_owned(),
+            organization: "default".to_owned(),
+            protocol: Protocol::Http,
+            token_env: Some(var.to_owned()),
+            username: Some("default".to_owned()),
+            service_name: None,
+            stream_name: None,
+            interval_ms: None,
+            timeout_ms: None,
+            signals: Signals {
+                metrics: true,
+                logs: false,
+                traces: false,
+            },
+        };
+        let headers = headers(&otlp);
+        unsafe { std::env::remove_var(var) };
+
+        // "default:o2oi_lnj34WU2JuY" → base64
+        let expected_cred = format!("default:{}", "o2oi_lnj34WU2JuY");
+        let expected_encoded = base64::engine::general_purpose::STANDARD.encode(expected_cred);
+        let expected_header = format!("Basic {expected_encoded}");
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some(expected_header.as_str())
+        );
+    }
+
     #[test]
     fn headers_ignore_missing_env_var() {
         let otlp = otlp(
@@ -564,6 +634,74 @@ mod tests {
                 traces: false,
             }
             .any()
+        );
+    }
+
+    /// Scenario: `stream_name` configurado → header `stream-name` en la exportación.
+    #[test]
+    fn headers_with_stream_name_include_stream_name_header() {
+        let otlp = Otlp {
+            endpoint: "http://localhost:5080".to_owned(),
+            organization: "default".to_owned(),
+            protocol: Protocol::Http,
+            token_env: None,
+            username: None,
+            service_name: None,
+            stream_name: Some("llm-gateway".to_owned()),
+            interval_ms: None,
+            timeout_ms: None,
+            signals: Signals {
+                metrics: true,
+                logs: false,
+                traces: false,
+            },
+        };
+        let h = headers(&otlp);
+        assert!(
+            h.contains_key("stream-name"),
+            "debe contener la cabecera stream-name"
+        );
+        assert_eq!(
+            h.get("stream-name").map(String::as_str),
+            Some("llm-gateway"),
+            "el valor de stream-name debe ser llm-gateway"
+        );
+        // Aun cuando hay stream-name, la autorización debe estar ausente si no hay token_env
+        assert!(
+            !h.contains_key("authorization"),
+            "sin token_env no debe haber cabecera authorization"
+        );
+    }
+
+    /// Scenario: `stream_name` en None → no hay header stream-name
+    #[test]
+    fn headers_without_stream_name_no_stream_name_header() {
+        let otlp = Otlp {
+            endpoint: "http://localhost:5080".to_owned(),
+            organization: "default".to_owned(),
+            protocol: Protocol::Http,
+            token_env: None,
+            username: None,
+            service_name: None,
+            stream_name: None,
+            interval_ms: None,
+            timeout_ms: None,
+            signals: Signals {
+                metrics: true,
+                logs: false,
+                traces: false,
+            },
+        };
+        let h = headers(&otlp);
+        assert!(
+            !h.contains_key("stream-name"),
+            "sin stream_name no debe haber cabecera stream-name"
+        );
+        // Aun sin stream-name, si hay token_env debe haber authorization
+        // (este test asume token_env None, así que la cabecera debe estar ausente)
+        assert!(
+            !h.contains_key("authorization"),
+            "sin token_env no debe haber cabecera authorization"
         );
     }
 }

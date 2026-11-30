@@ -79,10 +79,23 @@ pub struct Otlp {
     #[serde(default)]
     pub protocol: Protocol,
     /// Nombre de la variable de entorno con el token de ingesta (opcional).
-    /// El token se envía como `Authorization: Basic <token>`.
+    /// El token se envía como `Authorization: Basic <base64(user:token)>`,
+    /// donde `user` proviene de [`Otlp::username`] y `token` es el valor
+    /// obtenido de la variable de entorno. Si `username` no está definido,
+    /// se usa el comportamiento heredado: `token` se envía tal cual como
+    /// `Basic <token>` (sin prefix de usuario ni encoding adicional).
     pub token_env: Option<String>,
+    /// Usuario para la autenticación básica OTLP. Se une al token raw como
+    /// `user:token_raw` y el resultado se codifica en base64 para formar la
+    /// cabecera `Authorization: Basic <…>`. Obligatorio cuando OpenObserve u
+    /// otros backends exigen credenciales completas (usuario + token).
+    pub username: Option<String>,
     /// Nombre de servicio reportado como recurso OTel (opcional).
     pub service_name: Option<String>,
+    /// Nombre del stream destino en el colector (cabecera HTTP `stream-name`).
+    /// OpenObserve lo exige para enrutar los datos a un stream concreto; sin él,
+    /// todo va al stream `default`. Si es `None`, no se envía la cabecera.
+    pub stream_name: Option<String>,
     /// Intervalo de exportación de métricas y logs, en milisegundos
     /// (opcional; por defecto `telemetry::DEFAULT_OTLP_INTERVAL_MS`).
     pub interval_ms: Option<u64>,
