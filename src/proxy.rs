@@ -729,10 +729,12 @@ async fn route_with_failover(
                         request_id: request_id.to_owned(),
                         route: route.name.clone(),
                         model_id: Some(candidate.model.clone()),
+                        base_url: candidate.base_url.clone(),
                         streaming,
                         attempts,
                         failover: attempts > 1,
                         outcome: Outcome::Success.label(),
+                        result: Outcome::Success.label(),
                         finish_reason: None,
                         latency_ms: 0,
                         tokens_in: None,
@@ -824,10 +826,12 @@ async fn route_with_failover(
                             request_id: request_id.to_owned(),
                             route: route.name.clone(),
                             model_id: Some(candidate.model.clone()),
+                            base_url: candidate.base_url.clone(),
                             streaming,
                             attempts,
                             failover: attempts > 1,
                             outcome: Outcome::Success.label(),
+                            result: Outcome::Success.label(),
                             finish_reason,
                             latency_ms: started.elapsed().as_millis() as u64,
                             tokens_in: usage.prompt_tokens,
@@ -912,11 +916,11 @@ async fn route_with_failover(
     // Ledger de observabilidad (#39): la petición agotó la cadena; el evento
     // etiqueta con el modelo del último intento (si lo hubo) y registra el
     // resto de campos con lo conocido: un fallo también es un dato del ledger.
-    let (model_id, price) = last.map_or((None, None), |candidate| {
+    let (model_id, base_url, price) = last.map_or((None, None, None), |candidate| {
         let price = state
             .discovery
             .model_price(&candidate.base_url, &candidate.model);
-        (Some(candidate.model.clone()), price)
+        (Some(candidate.model.clone()), Some(candidate.base_url.clone()), price)
     });
     let event = RequestEvent {
         event_type: REQUEST_EVENT_TYPE,
@@ -924,10 +928,12 @@ async fn route_with_failover(
         request_id: request_id.to_owned(),
         route: route.name.clone(),
         model_id,
+        base_url: base_url.unwrap_or_default(),
         streaming,
         attempts,
         failover: attempts > 1,
         outcome: Outcome::AllFailed.label(),
+        result: Outcome::AllFailed.label(),
         finish_reason: None,
         latency_ms: started.elapsed().as_millis() as u64,
         tokens_in: None,
@@ -1476,6 +1482,8 @@ struct RequestEvent {
     route: String,
     /// Modelo del último intento; `None` si no se intentó ninguno.
     model_id: Option<String>,
+    /// URL base del backend que atendió la petición (o del último intento).
+    base_url: String,
     /// `true` si la petición era `stream: true`.
     streaming: bool,
     /// Intentos reales contra upstream (con la API key resuelta).
@@ -1485,6 +1493,9 @@ struct RequestEvent {
     failover: bool,
     /// Resultado global de la petición (`success`/`all_failed`).
     outcome: &'static str,
+    /// Resultado de la petición, alias de [`RequestEvent::outcome`] para los
+    /// dashboards que consultan el campo `result`.
+    result: &'static str,
     /// `finish_reason` informado por el upstream, si se conoció.
     finish_reason: Option<String>,
     /// Latencia total de la petición, en ms (en streaming, hasta agotar el
@@ -2626,10 +2637,12 @@ route:
             request_id: "req-test-1".to_owned(),
             route: "code".to_owned(),
             model_id: Some("acme/flash-a".to_owned()),
+            base_url: "http://localhost:11434/v1".to_owned(),
             streaming: false,
             attempts: 1,
             failover: false,
             outcome: "success",
+            result: "success",
             finish_reason: Some("stop".to_owned()),
             latency_ms: 42,
             tokens_in: Some(1000),
