@@ -1,4 +1,6 @@
-# PLAN — Dashboard LLM Gateway Nemerton vacío
+# PLAN-016 — Dashboard «LLM Gateway — Nemotron» vacío
+
+> **Estado:** cerrado el 2026-12-01. El dashboard se recreó por API (nuevo ID `7533412240611868672`, 6 paneles verificados con datos). Se archivó el 2026-12-03 al mover el plan de la raíz a `plans/`. Lecciones: el problema era el renderizado/time-range del dashboard v8, no la ausencia de datos ni el export OTLP.
 
 ## PROBLEMA
 El dashboard "LLM Gateway — Nemotron" (ID 7533258695396818944) en OpenObserve muestra paneles vacíos aunque los datos existen y las queries SQL devuelven resultados correctos por API. Las 6 queries del dashboard devuelven filas completas cuando se ejecutan manualmente.
