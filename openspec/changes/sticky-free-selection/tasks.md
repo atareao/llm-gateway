@@ -32,6 +32,7 @@
 
 ## 5. Verificación manual
 
-- [ ] 5.1 Desplegar el binario, reiniciar `llm-gateway` y comprobar en `/metrics`/logs que `route=code` mantiene el mismo `model_id` entre peticiones (sin `429`/`5xx`).
+- [x] 5.1 Desplegar el binario, reiniciar `llm-gateway` y comprobar en `/metrics`/logs que `route=code` mantiene el mismo `model_id` entre peticiones (sin `429`/`5xx`).
+  - Desplegado el 2026-12-03 22:09 CET (binario `~/.local/bin/llm-gateway`, servicio `active`). Con el gate free abierto (`llm_gateway_free_quota_remaining{base_url="https://openrouter.ai/api/v1"} 0` y 6 saltos contados), todas las peticiones de `route=code` usaron el mismo `model_id` del tier de pago (`deepseek/deepseek-v4.1-flash-1017`). La estabilidad del tier **free** queda pendiente de comprobar tras el reset de cuota (00:00 UTC).
 - [ ] 5.2 Activar `discovery.rotation: true` en una ruta de prueba, reiniciar y comprobar que el `model_id` rota entre peticiones.
 - [ ] 5.3 Comprobar en OpenObserve que los eventos `gateway_requests` de una ruta muestran un `model_id` estable tras el cambio.
