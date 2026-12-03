@@ -970,7 +970,10 @@ route:
         .discovery
         .as_ref()
         .expect("el bloque discovery debe conservarse");
-    assert!(discovery.rotation, "`rotation: true` debe activar el round-robin");
+    assert!(
+        discovery.rotation,
+        "`rotation: true` debe activar el round-robin"
+    );
     assert_eq!(discovery.refresh_interval_ms, 300_000);
     assert_eq!(discovery.blacklist_cooldown_ms, 60_000);
 }

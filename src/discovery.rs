@@ -1561,8 +1561,7 @@ impl Registry {
         }
 
         if entry.rotation {
-            let offset =
-                entry.rotation_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
+            let offset = entry.rotation_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
             candidates.rotate_left(offset);
             return candidates;
         }
