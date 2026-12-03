@@ -1098,7 +1098,10 @@ struct DynamicBackend {
     reselect_interval: Duration,
     /// Mejora relativa mínima de precio exigida para cambiar de modelo de pago.
     min_price_delta: f64,
-    rotation: AtomicUsize,
+    /// Rotación round-robin del tier free (opt-in vía `discovery.rotation`).
+    rotation: bool,
+    /// Contador de rotación del tier free; solo se usa con `rotation = true`.
+    rotation_counter: AtomicUsize,
 }
 
 impl DynamicBackend {
@@ -1162,6 +1165,8 @@ pub struct Registry {
     quota_targets: Vec<QuotaTarget>,
     /// Selección pegajosa por `(route, backend)` de los backends de pago.
     paid_selections: RwLock<HashMap<(usize, usize), PaidSelection>>,
+    /// Selección pegajosa por `(route, backend)` de los backends `openrouter_free`.
+    free_selections: RwLock<HashMap<(usize, usize), String>>,
     /// Patrones de `allow` ya avisados como huérfanos, por `(base_url, patrón)`.
     ///
     /// Evita emitir el mismo aviso en cada expansión (hot path): un patrón solo
@@ -1254,7 +1259,8 @@ impl Registry {
                         .map_or(crate::config::DEFAULT_MIN_PRICE_DELTA, |discovery| {
                             discovery.min_price_delta
                         }),
-                    rotation: AtomicUsize::new(0),
+                    rotation: discovery.is_some_and(|discovery| discovery.rotation),
+                    rotation_counter: AtomicUsize::new(0),
                 });
             }
         }
@@ -1276,6 +1282,7 @@ impl Registry {
             respect_daily_quota,
             quota_targets,
             paid_selections: RwLock::new(HashMap::new()),
+            free_selections: RwLock::new(HashMap::new()),
             warned_allow_patterns: Mutex::new(HashSet::new()),
         }
     }
@@ -1497,10 +1504,11 @@ impl Registry {
     /// elegibles, en orden de preferencia.
     ///
     /// En un backend `openrouter_free` son los modelos free clasificados para su
-    /// perfil, excluyendo los que están en blacklist y aplicando rotación
-    /// round-robin entre peticiones sucesivas. En un backend `openrouter_paid`
-    /// son los modelos de la lista curada ordenados por precio, con selección
-    /// pegajosa y sin rotación.
+    /// perfil, excluyendo los que están en blacklist y manteniendo el modelo
+    /// elegido (selección pegajosa) salvo con `discovery.rotation: true`, que
+    /// aplica rotación round-robin entre peticiones sucesivas. En un backend
+    /// `openrouter_paid` son los modelos de la lista curada ordenados por
+    /// precio, con selección pegajosa y sin rotación.
     ///
     /// Devuelve una lista vacía si el backend no es dinámico, no hay catálogo o
     /// el perfil no aporta candidatos.
@@ -1521,13 +1529,25 @@ impl Registry {
         };
 
         match entry.tier {
-            Tier::Free => self.expand_free(entry, &catalog),
+            Tier::Free => self.expand_free(route, backend, entry, &catalog),
             Tier::Paid => self.expand_paid(route, backend, entry, &catalog),
         }
     }
 
-    /// Expansión del tier free: clasificación por perfil más rotación round-robin.
-    fn expand_free(&self, entry: &DynamicBackend, catalog: &[ModelEntry]) -> Vec<String> {
+    /// Expansión del tier free: clasificación por perfil y selección pegajosa
+    /// (o rotación round-robin con `discovery.rotation: true`).
+    ///
+    /// Por defecto devuelve al frente el modelo elegido en la expansión anterior
+    /// de `(route, backend)` mientras siga siendo elegible; el resto queda en
+    /// orden de clasificación como failover. Si el pegajoso entra en blacklist o
+    /// desaparece del catálogo, se elige el primer elegible y se mantiene.
+    fn expand_free(
+        &self,
+        route: usize,
+        backend: usize,
+        entry: &DynamicBackend,
+        catalog: &[ModelEntry],
+    ) -> Vec<String> {
         let eligible = eligible_models(catalog);
         let ordered = classify(&eligible, entry.classify_context());
         self.metrics
@@ -1535,10 +1555,34 @@ impl Registry {
 
         let mut candidates = self.blacklist.retain_eligible(&ordered);
         if candidates.is_empty() {
+            // Sin candidatos elegibles no hay elección que conservar.
+            self.write_free_selections().remove(&(route, backend));
             return candidates;
         }
-        let offset = entry.rotation.fetch_add(1, Ordering::Relaxed) % candidates.len();
-        candidates.rotate_left(offset);
+
+        if entry.rotation {
+            let offset =
+                entry.rotation_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
+            candidates.rotate_left(offset);
+            return candidates;
+        }
+
+        let sticky = self
+            .free_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .cloned();
+        if let Some(sticky) = sticky
+            && let Some(position) = candidates.iter().position(|model| model == &sticky)
+        {
+            let model = candidates.remove(position);
+            candidates.insert(0, model);
+        }
+        // El primer candidato es el pegajoso (si seguía elegible) o la cabeza de
+        // la clasificación: en ambos casos es el que se conserva.
+        self.write_free_selections()
+            .insert((route, backend), candidates[0].clone());
         candidates
     }
 
@@ -1675,6 +1719,16 @@ impl Registry {
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, HashMap<(usize, usize), PaidSelection>> {
         self.paid_selections
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Toma el lock de escritura de las selecciones free, ignorando un posible
+    /// envenenamiento.
+    fn write_free_selections(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<(usize, usize), String>> {
+        self.free_selections
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -2412,6 +2466,81 @@ route:
             1,
             "al expirar el gate el free vuelve a proponerse"
         );
+    }
+
+    /// Scenario: Cambio de pegajoso por baja del catálogo → si el modelo
+    /// pegajoso desaparece tras un refresco, se pasa al primer elegible y se
+    /// mantiene.
+    #[tokio::test]
+    async fn sticky_free_switches_when_model_removed_from_catalog() {
+        let base = "http://sticky-free.test/v1";
+        let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
+        let catalog = registry.catalog(base).expect("caché registrada");
+        let free = |id: &str| entry(id, &["tools", "tool_choice"], json!("0"), json!("0"));
+
+        catalog.seed(vec![free("dyn/aa:free"), free("dyn/bb:free")]);
+        let first = registry.expand(0, 0).await;
+        assert_eq!(
+            first.first().map(String::as_str),
+            Some("dyn/aa:free"),
+            "la primera elección es la cabeza de la clasificación"
+        );
+        assert_eq!(
+            registry.expand(0, 0).await,
+            first,
+            "el modelo pegajoso se mantiene entre expansiones"
+        );
+
+        catalog.seed(vec![free("dyn/bb:free")]);
+        let switched = registry.expand(0, 0).await;
+        assert_eq!(
+            switched.first().map(String::as_str),
+            Some("dyn/bb:free"),
+            "si el pegajoso sale del catálogo se elige el primer elegible"
+        );
+        assert_eq!(
+            registry.expand(0, 0).await,
+            switched,
+            "el nuevo pegajoso también se mantiene"
+        );
+    }
+
+    /// Rotación con un único candidato: `offset % 1` no debe entrar en pánico.
+    #[tokio::test]
+    async fn rotation_with_single_candidate_does_not_panic() {
+        let base = "http://rotation-single.test/v1";
+        let yaml = format!(
+            r#"
+route:
+  - name: rotation-single-unit
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          rotation: true
+"#
+        );
+        let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+        let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+        registry
+            .catalog(base)
+            .expect("caché registrada")
+            .seed(vec![entry(
+                "dyn/aa:free",
+                &["tools", "tool_choice"],
+                json!("0"),
+                json!("0"),
+            )]);
+
+        for _ in 0..2 {
+            assert_eq!(
+                registry.expand(0, 0).await,
+                vec!["dyn/aa:free".to_owned()],
+                "con un solo candidato la rotación es un no-op"
+            );
+        }
     }
 
     /// `base_url` del backend de pago de los tests.
