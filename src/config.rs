@@ -290,6 +290,13 @@ pub struct Discovery {
     /// Mejora relativa mínima de precio exigida para cambiar de modelo de pago.
     #[serde(default = "default_min_price_delta")]
     pub min_price_delta: f64,
+    /// Rotación round-robin del tier free entre peticiones sucesivas.
+    ///
+    /// Por defecto `false`: selección pegajosa (se mantiene el primer modelo
+    /// elegible de la clasificación mientras siga siéndolo). Con `true` se
+    /// recupera el reparto de carga round-robin.
+    #[serde(default)]
+    pub rotation: bool,
 }
 
 /// Reclasificaciones manuales aplicadas a la heurística de clasificación.

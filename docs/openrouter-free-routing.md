@@ -7,7 +7,8 @@ El gateway incorpora **rutas dinámicas de OpenRouter**, especializadas por
 concreto en la configuración, un backend de tipo `openrouter_free` descubre el
 catálogo público de OpenRouter, filtra los modelos gratuitos que admiten
 *tool-calling*, los clasifica según el perfil y los usa como cadena de candidatos
-con **failover**, **rotación round-robin** y **blacklist dinámica**.
+con **failover**, **selección pegajosa** (rotación round-robin opt-in) y
+**blacklist dinámica**.
 
 Sobre ese tier free se añaden dos mecanismos:
 
@@ -37,9 +38,9 @@ Es opt-in: las configuraciones existentes siguen funcionando sin cambios
 - `src/classify.rs` — heurística de clasificación por perfil, `min_context`,
   overrides y la clasificación del tier de pago (`classify_paid`, `matches_allow`,
   `blend_price`).
-- `src/proxy.rs` — expansión de backends dinámicos en su posición, rotación,
-  blacklist al recibir `429`/`5xx`/`Retry-After`, detección del `429` de cuota
-  diaria y fallback / `AllBackendsFailed`.
+- `src/proxy.rs` — expansión de backends dinámicos en su posición, selección
+  pegajosa (o rotación opt-in), blacklist al recibir `429`/`5xx`/`Retry-After`,
+  detección del `429` de cuota diaria y fallback / `AllBackendsFailed`.
 - `src/metrics.rs` — series `llm_gateway_discovery_*`, el gauge
   `llm_gateway_free_quota_remaining` y el counter
   `llm_gateway_free_quota_skips_total`.
@@ -85,18 +86,31 @@ concretos. Un `include` que no es elegible (ausente del catálogo, filtrado por
 `tracing::warn!` con el modelo, el perfil y la `base_url`; la lista resultante
 no cambia.
 
-### Expansión y rotación
+### Expansión y selección pegajosa
 
 En cada petición, cada backend `openrouter_free` se **expande en su posición**
 dentro de la ruta a los modelos concretos clasificados para su perfil. La
 expansión aplica:
 
 - exclusión de los modelos en blacklist;
-- **rotación round-robin**: entre peticiones sucesivas el primer modelo de la
-  lista avanza, de modo que la carga se reparte entre los elegibles.
+- **selección pegajosa por defecto**: el modelo elegido en la expansión anterior
+  de ese `(route, backend)` se mantiene **al frente** mientras siga siendo
+  elegible (presente en el catálogo y fuera de la blacklist). El resto de
+  elegibles queda detrás en el orden de la clasificación como *failover*. Si no
+  hay estado previo, se elige el primer modelo de la clasificación;
+- **rotación round-robin opt-in** con `discovery.rotation: true`: entre
+  peticiones sucesivas el primer modelo de la lista avanza, de modo que la carga
+  se reparte entre los elegibles. En este modo no se guarda estado pegajoso.
 
-Si un perfil no aporta candidatos, el backend dinámico no añade ninguno y la
-ruta continúa con el siguiente backend.
+El modelo pegajoso solo cambia cuando deja de ser elegible: si entra en
+**blacklist** (por `429`/`5xx`/`Retry-After`) o **desaparece del catálogo** tras
+un refresco, la siguiente expansión empieza por el primer elegible y lo conserva
+mientras siga siéndolo. El estado no persiste entre reinicios: tras arrancar, la
+primera elección es la cabeza de la clasificación.
+
+Si un perfil no aporta candidatos, el backend dinámico no añade ninguno, se
+limpia el estado pegajoso de esa clave y la ruta continúa con el siguiente
+backend.
 
 ### Blacklist dinámica
 
@@ -208,10 +222,10 @@ observado. En cada expansión:
   cambia de inmediato al más barato disponible, sin esperar la cadencia.
 
 El modelo elegido va **al frente** de la lista de candidatos; el resto, en orden
-de precio, es el *failover*. A diferencia del tier free, el tier de pago **no
-rota** (round-robin): dos expansiones consecutivas devuelven el mismo primer
-candidato. El respaldo de pago tampoco pertenece al tier free, así que no cuenta
-como salto ni reabre el gate.
+de precio, es el *failover*. El tier de pago **no rota** (round-robin) en ningún
+caso: dos expansiones consecutivas devuelven el mismo primer candidato. El
+respaldo de pago tampoco pertenece al tier free, así que no cuenta como salto ni
+reabre el gate.
 
 ## Configuración
 
@@ -232,6 +246,7 @@ Campos nuevos del `Backend` y sus valores por defecto reales:
 | `discovery.allow` | lista | vacía | Lista curada de patrones glob (solo `openrouter_paid`). |
 | `discovery.reselect_interval_ms` | `u64` | `14400000` (4 h) | Cadencia mínima de reselección del modelo de pago. |
 | `discovery.min_price_delta` | `f64` | `0.20` | Mejora relativa mínima exigida para cambiar de modelo de pago. |
+| `discovery.rotation` | `bool` | `false` | Rotación round-robin del tier free. `false` = selección pegajosa; `true` = round-robin entre peticiones. |
 
 Notas:
 
@@ -241,10 +256,10 @@ Notas:
 - El bloque `discovery` es opcional. Cada campo usa su propio default si se
   omite (`refresh_interval_ms: 300000`, `blacklist_cooldown_ms: 60000`,
   `min_context: None`, `overrides: None`, `allow: []`, `reselect_interval_ms:
-  14400000`, `min_price_delta: 0.20`), así que `discovery: { min_context: 32768
-  }` es válido. Un `0` explícito en los TTL sigue siendo error, igual que un
-  `quota_poll_interval_ms: 0`, un `min_price_delta` negativo o no finito, o un
-  patrón **vacío** en `allow`.
+  14400000`, `min_price_delta: 0.20`, `rotation: false`), así que `discovery: {
+  min_context: 32768 }` es válido. Un `0` explícito en los TTL sigue siendo
+  error, igual que un `quota_poll_interval_ms: 0`, un `min_price_delta` negativo
+  o no finito, o un patrón **vacío** en `allow`.
 - El catálogo se comparte por `base_url`: todos los backends dinámicos
   (`openrouter_free` y `openrouter_paid`) que usan la misma `base_url` deben
   declarar el **mismo TTL efectivo** (explícito o por default), en la misma ruta
@@ -270,6 +285,7 @@ route:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: 60000
           min_context: 32768
+          # rotation: true   # opt-in: round-robin; por defecto, selección pegajosa
       - kind: openrouter_paid                  # respaldo de pago por perfil
         profile: architect
         base_url: "https://openrouter.ai/api/v1"
@@ -343,6 +359,9 @@ El descubrimiento del catálogo (`GET /models`) es público y **no** usa la clav
   de la lista curada del backend `openrouter_paid` (la cabecera
   `x-gateway-backend` lo identifica como `<base_url>#<modelo>`), sin intentos
   free y con el contador de saltos incrementando.
+- Dos peticiones sucesivas a una ruta free sin `discovery.rotation` devuelven el
+  mismo `x-gateway-backend` (`<base_url>#<modelo>`); con `rotation: true` el
+  primer modelo rota entre peticiones.
 - Inferencia real a través del gateway con `finish_reason: stop`.
 - Failover: con el tier free agotado (gate abierto, todos en blacklist o
   fallando), responde el respaldo de pago.
@@ -373,6 +392,13 @@ Resumen de las decisiones de `design.md`:
   precio añade varianza y coste de *cold start*; la cadencia + histéresis
   (`reselect_interval_ms`, `min_price_delta`) mantiene estabilidad y solo migra
   ante una mejora clara, salvo que el modelo elegido caiga.
+- **Selección pegajosa del tier free por defecto**: la rotación round-robin
+  cambiaba de modelo en cada petición (de un 550B a un 1.7B, por ejemplo), lo que
+  añade varianza de calidad, latencia y fiabilidad de tool-calling, y no amplía
+  la cuota (que es por clave, no por modelo). Mantener el primer elegible de la
+  clasificación respeta la decisión del perfil; el reparto de carga queda como
+  opt-in con `discovery.rotation: true`. El cambio de pegajoso solo por
+  inelegibilidad (blacklist o baja del catálogo) maximiza la estabilidad.
 - **Un solo catálogo para free y pago**: mismo `/models` y mismo TTL por
   `base_url`, lo que garantiza que la lista curada se evalúe contra el catálogo
   ya cacheado, sin tráfico extra.

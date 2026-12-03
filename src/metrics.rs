@@ -1203,6 +1203,7 @@ mod tests {
                         allow: Vec::new(),
                         reselect_interval_ms: 14_400_000,
                         min_price_delta: 0.20,
+                        rotation: false,
                     }),
                     warmup: None,
                 }],

@@ -920,7 +920,11 @@ async fn route_with_failover(
         let price = state
             .discovery
             .model_price(&candidate.base_url, &candidate.model);
-        (Some(candidate.model.clone()), Some(candidate.base_url.clone()), price)
+        (
+            Some(candidate.model.clone()),
+            Some(candidate.base_url.clone()),
+            price,
+        )
     });
     let event = RequestEvent {
         event_type: REQUEST_EVENT_TYPE,
