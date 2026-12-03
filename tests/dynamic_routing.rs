@@ -337,10 +337,11 @@ route:
     );
 }
 
-/// Scenario: Rotación round-robin → el primer modelo rota entre peticiones.
+/// Scenario: Selección pegajosa por defecto → el primer modelo se mantiene
+/// entre peticiones sucesivas mientras siga elegible.
 #[tokio::test]
-async fn round_robin_rotates_between_requests() {
-    let (base, _mock) = spawn_openrouter(two_model_catalog()).await;
+async fn sticky_by_default_keeps_same_model_between_requests() {
+    let (base, mock) = spawn_openrouter(two_model_catalog()).await;
     let yaml = r#"
 route:
   - name: free-code
@@ -360,7 +361,86 @@ route:
 
     // El identificador emitido lleva el modelo expandido, nunca `dynamic`.
     assert_eq!(first, format!("{base}#dyn/aa:free"), "1ª petición");
+    assert_eq!(
+        second,
+        format!("{base}#dyn/aa:free"),
+        "sin `rotation` la 2ª petición reutiliza el modelo pegajoso"
+    );
+    assert_eq!(
+        mock.count("dyn/aa:free"),
+        2,
+        "el modelo pegajoso debe recibir ambas peticiones"
+    );
+}
+
+/// Scenario: Rotación round-robin opt-in → el primer modelo rota entre
+/// peticiones cuando `discovery.rotation: true`.
+#[tokio::test]
+async fn rotation_true_rotates_between_requests() {
+    let (base, _mock) = spawn_openrouter(two_model_catalog()).await;
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "{key_env}"
+        discovery:
+          rotation: true
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: {cooldown}
+"#;
+    let gateway = spawn_gateway(yaml, &base, 60_000).await;
+
+    let first = backend_header(&chat(&gateway, "free-code").await);
+    let second = backend_header(&chat(&gateway, "free-code").await);
+
+    assert_eq!(first, format!("{base}#dyn/aa:free"), "1ª petición");
     assert_eq!(second, format!("{base}#dyn/bb:free"), "2ª petición");
+}
+
+/// Scenario: Cambio de pegajoso por blacklist → el 429 marca `aa` y las
+/// expansiones sucesivas se quedan en `bb` sin volver a tocar `aa`.
+#[tokio::test]
+async fn blacklisted_sticky_model_switches_and_stays() {
+    let (base, mock) = spawn_openrouter(two_model_catalog()).await;
+    mock.set("dyn/aa:free", StatusCode::TOO_MANY_REQUESTS);
+    mock.set("dyn/bb:free", StatusCode::OK);
+
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "{key_env}"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: {cooldown}
+"#;
+    let gateway = spawn_gateway(yaml, &base, 60_000).await;
+
+    assert_eq!(
+        chat(&gateway, "free-code").await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        chat(&gateway, "free-code").await.status(),
+        reqwest::StatusCode::OK
+    );
+
+    assert_eq!(
+        mock.count("dyn/aa:free"),
+        1,
+        "el modelo en blacklist no debe reintentarse"
+    );
+    assert_eq!(
+        mock.count("dyn/bb:free"),
+        2,
+        "el nuevo pegajoso debe servir ambas peticiones tras el 429"
+    );
 }
 
 /// Scenario: 429 marca el modelo en blacklist → no se reintenta en la siguiente.

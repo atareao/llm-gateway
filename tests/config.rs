@@ -908,3 +908,69 @@ fn ledger_events_enabled_resolves_explicit_optout() {
         "events: false debe desactivar los eventos del ledger"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Selección pegajosa del tier free (change sticky-free-selection)
+// ---------------------------------------------------------------------------
+
+/// 1.1: sin `rotation` en `discovery`, el default es selección pegajosa y el
+/// resto de campos conserva sus defaults.
+#[test]
+fn discovery_rotation_defaults_to_false() {
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+"#;
+    let file = write_temp(yaml);
+
+    let config = load(file.path()).expect("config free válida");
+
+    let discovery = config.route[0].backend[0]
+        .discovery
+        .as_ref()
+        .expect("el bloque discovery debe conservarse");
+    assert!(
+        !discovery.rotation,
+        "sin `rotation` el tier free debe ser pegajoso"
+    );
+    assert_eq!(
+        discovery.refresh_interval_ms, 300_000,
+        "el default de `rotation` no altera el resto de campos"
+    );
+}
+
+/// 1.1: `rotation: true` se parsea sin alterar el resto de campos.
+#[test]
+fn discovery_rotation_true_is_parsed() {
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          rotation: true
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+"#;
+    let file = write_temp(yaml);
+
+    let config = load(file.path()).expect("config free válida");
+
+    let discovery = config.route[0].backend[0]
+        .discovery
+        .as_ref()
+        .expect("el bloque discovery debe conservarse");
+    assert!(discovery.rotation, "`rotation: true` debe activar el round-robin");
+    assert_eq!(discovery.refresh_interval_ms, 300_000);
+    assert_eq!(discovery.blacklist_cooldown_ms, 60_000);
+}
