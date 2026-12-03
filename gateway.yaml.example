@@ -34,7 +34,9 @@ route:
   # Rutas dinámicas de modelos por perfil. El backend `kind: openrouter_free`
   # descubre el catálogo free (GET /models), clasifica los modelos con
   # tool-calling para el `profile` y los usa como cadena de candidatos con
-  # failover, rotación y blacklist. El `model` se ignora en los backends
+  # failover, selección pegajosa y blacklist. Por defecto mantiene el mismo
+  # modelo entre peticiones mientras siga elegible; `discovery.rotation: true`
+  # recupera el round-robin. El `model` se ignora en los backends
   # dinámicos. Cuando la cuota diaria free se agota (gate global), la ruta salta
   # el tier free y sirve desde el backend `kind: openrouter_paid`, que comparte
   # el catálogo y elige el modelo **más barato** de la lista curada
@@ -51,6 +53,7 @@ route:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: 60000
           min_context: 32768
+          # rotation: true   # opt-in: round-robin; por defecto, selección pegajosa
       # Respaldo de PAGO dinámico: el más barato de la lista curada.
       - kind: openrouter_paid
         profile: architect
