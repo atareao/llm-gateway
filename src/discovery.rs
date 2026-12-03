@@ -1231,6 +1231,21 @@ impl Registry {
                         }),
                     }
                 }
+                let tier = if backend.is_free_tier() {
+                    Tier::Free
+                } else {
+                    Tier::Paid
+                };
+                if tier == Tier::Paid && discovery.is_some_and(|discovery| discovery.rotation) {
+                    // `expand_paid` nunca rota: avisar una vez al arrancar en vez
+                    // de ignorar la clave en silencio.
+                    tracing::warn!(
+                        route = %route.name,
+                        backend = backend_idx,
+                        base_url = %backend.base_url,
+                        "`rotation` no aplica a backends de pago; se ignora"
+                    );
+                }
                 index.insert((route_idx, backend_idx), dynamic.len());
                 dynamic.push(DynamicBackend {
                     profile: backend.profile(),
@@ -1242,11 +1257,7 @@ impl Registry {
                             crate::config::DEFAULT_BLACKLIST_COOLDOWN_MS,
                         )),
                     overrides: discovery.and_then(|discovery| discovery.overrides.clone()),
-                    tier: if backend.is_free_tier() {
-                        Tier::Free
-                    } else {
-                        Tier::Paid
-                    },
+                    tier,
                     respect_daily_quota: respect,
                     allow: discovery
                         .map(|discovery| discovery.allow.clone())
@@ -1566,12 +1577,8 @@ impl Registry {
             return candidates;
         }
 
-        let sticky = self
-            .free_selections
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(route, backend))
-            .cloned();
+        let mut selections = self.write_free_selections();
+        let sticky = selections.get(&(route, backend)).cloned();
         if let Some(sticky) = sticky
             && let Some(position) = candidates.iter().position(|model| model == &sticky)
         {
@@ -1579,9 +1586,13 @@ impl Registry {
             candidates.insert(0, model);
         }
         // El primer candidato es el pegajoso (si seguía elegible) o la cabeza de
-        // la clasificación: en ambos casos es el que se conserva.
-        self.write_free_selections()
-            .insert((route, backend), candidates[0].clone());
+        // la clasificación: en ambos casos es el que se conserva. Solo se
+        // reescribe si cambia, para no invalidar lectores concurrentes sin motivo.
+        let chosen = &candidates[0];
+        if selections.get(&(route, backend)) != Some(chosen) {
+            selections.insert((route, backend), chosen.clone());
+        }
+        drop(selections);
         candidates
     }
 
