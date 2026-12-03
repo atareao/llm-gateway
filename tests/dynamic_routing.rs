@@ -224,6 +224,20 @@ fn two_model_catalog() -> Value {
     ]})
 }
 
+/// Catálogo con tres modelos free elegibles (mismo tier y contexto → orden por
+/// id). El tercero permite distinguir el failover pegajoso de la rotación: con
+/// dos modelos ambos modos sirven el mismo segundo modelo.
+fn three_model_catalog() -> Value {
+    json!({"data": [
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+         "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
+        {"id": "dyn/bb:free", "name": "BB", "context_length": 1000,
+         "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
+        {"id": "dyn/cc:free", "name": "CC", "context_length": 1000,
+         "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
+    ]})
+}
+
 /// Catálogo con un único modelo free elegible.
 fn one_model_catalog() -> Value {
     json!({"data": [
@@ -371,13 +385,18 @@ route:
         2,
         "el modelo pegajoso debe recibir ambas peticiones"
     );
+    assert_eq!(
+        mock.count("dyn/bb:free"),
+        0,
+        "sin `rotation` el failover no debe usarse mientras `aa` siga elegible"
+    );
 }
 
 /// Scenario: Rotación round-robin opt-in → el primer modelo rota entre
 /// peticiones cuando `discovery.rotation: true`.
 #[tokio::test]
 async fn rotation_true_rotates_between_requests() {
-    let (base, _mock) = spawn_openrouter(two_model_catalog()).await;
+    let (base, mock) = spawn_openrouter(two_model_catalog()).await;
     let yaml = r#"
 route:
   - name: free-code
@@ -398,6 +417,16 @@ route:
 
     assert_eq!(first, format!("{base}#dyn/aa:free"), "1ª petición");
     assert_eq!(second, format!("{base}#dyn/bb:free"), "2ª petición");
+    assert_eq!(
+        mock.count("dyn/aa:free"),
+        1,
+        "la rotación sirve `aa` una vez"
+    );
+    assert_eq!(
+        mock.count("dyn/bb:free"),
+        1,
+        "la rotación sirve `bb` una vez"
+    );
 }
 
 /// Scenario: Cambio de pegajoso por blacklist → el 429 marca `aa` y las
@@ -440,6 +469,56 @@ route:
         mock.count("dyn/bb:free"),
         2,
         "el nuevo pegajoso debe servir ambas peticiones tras el 429"
+    );
+}
+
+/// Scenario: Failover pegajoso con tres modelos → tras blacklistear `aa`, la
+/// siguiente petición repite `bb` (no avanza a `cc`).
+///
+/// Con `rotation: true` la 2ª petición serviría `cc` (round-robin sobre el
+/// catálogo desplazado por el fallo), mientras que sin rotación repite `bb`.
+/// Por eso los conteos `aa == 1`, `bb == 2`, `cc == 0` distinguen ambos modos;
+/// con un catálogo de dos modelos la diferencia sería invisible.
+#[tokio::test]
+async fn sticky_failover_keeps_next_model_after_blacklist() {
+    let (base, mock) = spawn_openrouter(three_model_catalog()).await;
+    mock.set("dyn/aa:free", StatusCode::TOO_MANY_REQUESTS);
+    mock.set("dyn/bb:free", StatusCode::OK);
+    mock.set("dyn/cc:free", StatusCode::OK);
+
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "{key_env}"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: {cooldown}
+"#;
+    let gateway = spawn_gateway(yaml, &base, 60_000).await;
+
+    let first = backend_header(&chat(&gateway, "free-code").await);
+    let second = backend_header(&chat(&gateway, "free-code").await);
+
+    assert_eq!(
+        first,
+        format!("{base}#dyn/bb:free"),
+        "`aa` falla y se blacklistea: la 1ª petición cae a `bb`"
+    );
+    assert_eq!(
+        second,
+        format!("{base}#dyn/bb:free"),
+        "sin `rotation` la 2ª petición conserva el pegajoso `bb`"
+    );
+    assert_eq!(mock.count("dyn/aa:free"), 1, "`aa` solo se intenta una vez");
+    assert_eq!(mock.count("dyn/bb:free"), 2, "`bb` sirve ambas peticiones");
+    assert_eq!(
+        mock.count("dyn/cc:free"),
+        0,
+        "el failover pegajoso no debe avanzar a `cc`"
     );
 }
 
