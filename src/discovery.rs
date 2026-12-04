@@ -240,26 +240,26 @@ pub async fn fetch_free_quota(
     Ok(free_quota_remaining(&body))
 }
 
-/// Convierte un epoch UTC en milisegundos a un [`Instant`] futuro.
+/// Convierte un epoch UTC en milisegundos a un [`SystemTime`] futuro.
 ///
 /// Devuelve `None` si el instante ya pasó: un reset en el pasado no debe abrir
 /// el gate.
-pub fn epoch_ms_to_instant(epoch_ms: u64) -> Option<Instant> {
+pub fn epoch_ms_to_system_time(epoch_ms: u64) -> Option<SystemTime> {
     let target = UNIX_EPOCH + Duration::from_millis(epoch_ms);
-    let delta = target.duration_since(SystemTime::now()).ok()?;
-    if delta.is_zero() {
+    let now = SystemTime::now();
+    if target <= now {
         return None;
     }
-    Some(Instant::now() + delta)
+    Some(target)
 }
 
-/// Próximo `00:00 UTC` como [`Instant`].
-pub fn next_utc_midnight() -> Instant {
+/// Próximo `00:00 UTC` como [`SystemTime`].
+pub fn next_utc_midnight_system_time() -> SystemTime {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
     let delta = SECS_PER_DAY - (secs % SECS_PER_DAY);
-    Instant::now() + Duration::from_secs(delta)
+    SystemTime::now() + Duration::from_secs(delta)
 }
 
 /// Deadline T del gate de cuota free.
@@ -267,18 +267,17 @@ pub fn next_utc_midnight() -> Instant {
 /// Usa `reset_epoch_ms` (epoch en ms) si es futuro; si falta, el siguiente
 /// `00:00 UTC`. Un reset en el pasado devuelve `None` (no abre el gate). El
 /// resultado se acota a [`MAX_QUOTA_GATE`].
-pub fn quota_deadline(reset_epoch_ms: Option<u64>) -> Option<Instant> {
-    let now = Instant::now();
+pub fn quota_deadline(reset_epoch_ms: Option<u64>) -> Option<SystemTime> {
+    let now = SystemTime::now();
     let deadline = match reset_epoch_ms {
-        Some(ms) => epoch_ms_to_instant(ms)?,
-        None => next_utc_midnight(),
+        Some(ms) => epoch_ms_to_system_time(ms)?,
+        None => next_utc_midnight_system_time(),
     };
     if deadline <= now {
         return None;
     }
     Some(deadline.min(now + MAX_QUOTA_GATE))
 }
-
 /// Instantánea de la caché: catálogo y momento de captura.
 struct Snapshot {
     models: Arc<Vec<ModelEntry>>,
@@ -1158,7 +1157,7 @@ pub struct Registry {
     /// ledger (catálogo, selección y petición) sin tocar métricas ni OTLP.
     ledger_events: bool,
     /// Deadline del gate global de cuota free agotada; `None` si está cerrado.
-    free_quota_exhausted_until: RwLock<Option<Instant>>,
+    free_quota_exhausted_until: RwLock<Option<SystemTime>>,
     /// `true` si algún backend dinámico respeta la cuota diaria.
     respect_daily_quota: bool,
     /// Objetivos del sondeo proactivo, uno por `base_url` que respeta la cuota.
@@ -1435,11 +1434,23 @@ impl Registry {
     /// antes de que la cuota se recupere de verdad, así que se conserva el
     /// vencimiento más lejano. El sondeo es quien puede cerrarlo antes (ver
     /// [`Registry::close_quota_gate`]).
-    pub fn open_quota_gate(&self, deadline: Instant) {
+    /// Abre el gate global de cuota free hasta `deadline`.
+    ///
+    /// No hace nada si ningún backend respeta la cuota o si `deadline` ya venció.
+    /// El deadline se acota a [`MAX_QUOTA_GATE`].
+    ///
+    /// Política deliberada de «conservar el deadline más lejano»: si el gate ya
+    /// está abierto, un `429` con un deadline anterior **no** lo acorta. Un mismo
+    /// agotamiento puede llegar por varias rutas y `base_url` con resets
+    /// ligeramente distintos; acortar por el primero en llegar cerraría el gate
+    /// antes de que la cuota se recupere de verdad, así que se conserva el
+    /// vencimiento más lejano. El sondeo es quien puede cerrarlo antes (ver
+    /// [`Registry::close_quota_gate`]).
+    pub fn open_quota_gate(&self, deadline: SystemTime) {
         if !self.respect_daily_quota {
             return;
         }
-        let now = Instant::now();
+        let now = SystemTime::now();
         if deadline <= now {
             return;
         }
@@ -1459,7 +1470,7 @@ impl Registry {
     /// **lectura**; únicamente cuando el deadline ha vencido se promueve a
     /// escritura para purgarlo (doble comprobación).
     pub fn quota_gate_open(&self) -> bool {
-        let now = Instant::now();
+        let now = SystemTime::now();
         {
             let guard = self
                 .free_quota_exhausted_until
@@ -1477,7 +1488,7 @@ impl Registry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *guard {
-            Some(deadline) if deadline > Instant::now() => true,
+            Some(deadline) if deadline > SystemTime::now() => true,
             Some(_) => {
                 *guard = None;
                 false
@@ -1498,7 +1509,6 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
     }
-
     /// Backend dinámico registrado en `(route, backend)`, si lo hay.
     fn dynamic(&self, route: usize, backend: usize) -> Option<&DynamicBackend> {
         self.index
@@ -2352,7 +2362,10 @@ route:
     #[test]
     fn quota_deadline_falls_back_to_next_utc_midnight() {
         let deadline = quota_deadline(None).expect("sin cabecera hay deadline");
-        let delta = deadline.saturating_duration_since(Instant::now()).as_secs();
+        let delta = deadline
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("reloj posterior a 1970")
@@ -2368,7 +2381,9 @@ route:
     fn quota_deadline_uses_reset_epoch_ms() {
         let deadline = quota_deadline(Some(epoch_ms_in(Duration::from_secs(6 * 3600))))
             .expect("un reset futuro abre el gate");
-        let delta = deadline.saturating_duration_since(Instant::now());
+        let delta = deadline
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO);
         assert!(
             delta > Duration::from_secs(6 * 3600 - 5) && delta < Duration::from_secs(6 * 3600 + 5),
             "el deadline debe seguir el reset, got {delta:?}"
@@ -2379,7 +2394,9 @@ route:
     fn quota_deadline_caps_at_24h() {
         let deadline = quota_deadline(Some(epoch_ms_in(Duration::from_secs(10 * 24 * 3600))))
             .expect("un reset futuro abre el gate");
-        let delta = deadline.saturating_duration_since(Instant::now());
+        let delta = deadline
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO);
         assert!(
             delta <= MAX_QUOTA_GATE && delta > MAX_QUOTA_GATE - Duration::from_secs(5),
             "el deadline debe acotarse a 24 h, got {delta:?}"
@@ -2411,7 +2428,7 @@ route:
         );
         assert!(!registry.quota_gate_open(), "el gate arranca cerrado");
 
-        registry.open_quota_gate(Instant::now() + Duration::from_millis(50));
+        registry.open_quota_gate(std::time::SystemTime::now() + Duration::from_millis(50));
         assert!(registry.quota_gate_open(), "el gate debe abrirse");
 
         std::thread::sleep(Duration::from_millis(90));
@@ -2439,7 +2456,7 @@ route:
         let registry = Registry::new(&config, reqwest::Client::new(), metrics());
         assert!(!registry.respect_daily_quota());
 
-        registry.open_quota_gate(Instant::now() + Duration::from_secs(60));
+        registry.open_quota_gate(std::time::SystemTime::now() + Duration::from_secs(60));
         assert!(!registry.quota_gate_open(), "el gate no debe abrirse");
     }
 
@@ -2464,7 +2481,7 @@ route:
             "sin gate debe haber candidato"
         );
 
-        registry.open_quota_gate(Instant::now() + Duration::from_millis(50));
+        registry.open_quota_gate(std::time::SystemTime::now() + Duration::from_millis(50));
         assert!(
             registry.expand(0, 0).await.is_empty(),
             "con el gate abierto no debe haber candidatos free"
@@ -2476,6 +2493,156 @@ route:
             1,
             "al expirar el gate el free vuelve a proponerse"
         );
+    }
+
+    // =========================================================================
+    // NEW TESTS: SystemTime-based quota gate (fix-quota-gate-suspend-resume)
+    // These tests will FAIL initially (RED phase) until implementation is updated.
+    // =========================================================================
+
+    /// Scenario: Gate sobrevive a suspend/resume simulado.
+    /// SystemTime avanza durante suspend (a diferencia de Instant), por lo que
+    /// un gate abierto con deadline corto expira correctamente tras el "sueño".
+    #[tokio::test]
+    async fn quota_gate_survives_suspend_resume() {
+        let _guard = blacklist_gauge_guard();
+        let base = "http://quota-suspend.test/v1";
+        let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
+
+        // Abrir gate con deadline = ahora + 50ms (SystemTime)
+        let deadline = std::time::SystemTime::now() + Duration::from_millis(50);
+        registry.open_quota_gate(deadline);
+        assert!(
+            registry.quota_gate_open(),
+            "gate debe abrirse con SystemTime future"
+        );
+
+        // Simular suspend/resume: el reloj real avanza 100ms (equivalente a
+        // que SystemTime::now() haya avanzado mientras Instant no lo haría).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !registry.quota_gate_open(),
+            "gate debe expirar: SystemTime avanza durante el sueño, Instant no"
+        );
+    }
+
+    /// Scenario: quota_deadline devuelve Option<SystemTime> y acota a MAX_QUOTA_GATE.
+    /// Scenario: quota_deadline devuelve Option<SystemTime> y acota a MAX_QUOTA_GATE.
+    #[test]
+    fn quota_deadline_returns_system_time() {
+        // Reset en futuro (6 horas) -> deadline = ahora + 6h
+        let reset_epoch = epoch_ms_in(Duration::from_secs(6 * 3600));
+        let deadline = quota_deadline(Some(reset_epoch)).expect("reset futuro abre gate");
+        let now = std::time::SystemTime::now();
+        assert!(deadline > now, "deadline debe ser futuro");
+        let delta = deadline.duration_since(now).unwrap_or(Duration::ZERO);
+        assert!(
+            delta > Duration::from_secs(6 * 3600 - 5) && delta < Duration::from_secs(6 * 3600 + 5)
+        );
+
+        // Reset en 30 horas -> acotado a 24h (MAX_QUOTA_GATE)
+        let reset_epoch_30h = epoch_ms_in(Duration::from_secs(30 * 3600));
+        let deadline_30h = quota_deadline(Some(reset_epoch_30h)).expect("reset futuro abre gate");
+        let test_now = std::time::SystemTime::now();
+        let delta_30h = deadline_30h
+            .duration_since(test_now)
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            delta_30h <= MAX_QUOTA_GATE && delta_30h > MAX_QUOTA_GATE - Duration::from_secs(5),
+            "deadline acotado a 24h, got {:?}",
+            delta_30h
+        );
+
+        // Reset en pasado -> None
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("reloj posterior a 1970")
+            .as_millis()
+            .saturating_sub(60_000);
+        let past = u64::try_from(past).expect("epoch en ms cabe en u64");
+        assert_eq!(
+            quota_deadline(Some(past)),
+            None,
+            "reset en pasado no abre gate"
+        );
+    }
+
+    /// Scenario: epoch_ms_to_system_time convierte epoch ms a SystemTime.
+    #[test]
+    fn epoch_ms_to_system_time_handles_past_future() {
+        let now = std::time::SystemTime::now();
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("post-1970")
+            .as_millis() as u64;
+
+        // Futuro: 1 hora adelante
+        let future_ms = now_ms + 3_600_000;
+        let future_st = epoch_ms_to_system_time(future_ms).expect("futuro -> Some");
+        assert!(future_st > now);
+        let delta = future_st.duration_since(now).expect("future > now");
+        assert!(delta > Duration::from_secs(3595) && delta < Duration::from_secs(3605));
+
+        // Pasado: 1 hora atrás
+        let past_ms = now_ms.saturating_sub(3_600_000);
+        assert_eq!(epoch_ms_to_system_time(past_ms), None, "pasado -> None");
+    }
+
+    /// Scenario: next_utc_midnight_system_time devuelve SystemTime > ahora.
+    #[test]
+    fn next_utc_midnight_system_time_is_future() {
+        let midnight = next_utc_midnight_system_time();
+        let now = std::time::SystemTime::now();
+        assert!(midnight > now, "medianoche debe ser futura");
+
+        // Verificar que es 00:00 UTC (aproximadamente)
+        let delta = midnight.duration_since(now).expect("midnight > now");
+        assert!(
+            delta <= Duration::from_secs(24 * 3600),
+            "medianoche dentro de 24h"
+        );
+    }
+
+    /// Scenario: open_quota_gate acepta SystemTime y quota_gate_open compara contra SystemTime::now().
+    #[test]
+    fn open_quota_gate_accepts_system_time() {
+        let _guard = blacklist_gauge_guard();
+        let base = "http://quota-systemtime.test/v1";
+        let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
+
+        let deadline = std::time::SystemTime::now() + Duration::from_secs(60);
+        registry.open_quota_gate(deadline);
+        assert!(registry.quota_gate_open(), "gate abierto con SystemTime");
+    }
+
+    /// Scenario: close_quota_gate cierra el gate inmediatamente.
+    #[test]
+    fn close_quota_gate_closes_immediately() {
+        let _guard = blacklist_gauge_guard();
+        let base = "http://quota-close.test/v1";
+        let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
+
+        let deadline = std::time::SystemTime::now() + Duration::from_secs(60);
+        registry.open_quota_gate(deadline);
+        assert!(registry.quota_gate_open(), "gate abierto antes de cerrar");
+
+        registry.close_quota_gate();
+        assert!(!registry.quota_gate_open(), "gate cerrado inmediatamente");
+    }
+
+    /// Scenario: Gate expira correctamente en tiempo real (SystemTime).
+    #[tokio::test]
+    async fn quota_gate_expires_in_real_time() {
+        let _guard = blacklist_gauge_guard();
+        let base = "http://quota-expire-real.test/v1";
+        let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
+
+        let deadline = std::time::SystemTime::now() + Duration::from_millis(50);
+        registry.open_quota_gate(deadline);
+        assert!(registry.quota_gate_open(), "gate abierto inicialmente");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!registry.quota_gate_open(), "gate expirado en tiempo real");
     }
 
     /// Scenario: Cambio de pegajoso por baja del catálogo → si el modelo

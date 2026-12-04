@@ -485,12 +485,14 @@ fn headers_show_daily_exhaustion(headers: &HeaderMap, reset_ms: Option<u64>) -> 
         return false;
     }
     reset_ms
-        .and_then(crate::discovery::epoch_ms_to_instant)
+        .and_then(crate::discovery::epoch_ms_to_system_time)
         .is_some_and(|deadline| {
-            deadline.saturating_duration_since(Instant::now()) > QUOTA_RESET_HORIZON
+            deadline
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or(Duration::ZERO)
+                > QUOTA_RESET_HORIZON
         })
 }
-
 /// Señal de cuota deducida del cuerpo de la respuesta.
 ///
 /// `limit_source` es autoritativo: `openrouter_free_tier_daily` abre el gate y
