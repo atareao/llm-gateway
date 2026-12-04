@@ -475,6 +475,13 @@ fn quota_reset_epoch_ms(headers: &HeaderMap) -> Option<u64> {
 
 /// `true` si las cabeceras indican agotamiento **diario**: `X-RateLimit-Remaining`
 /// a cero **y** un reset a más de [`QUOTA_RESET_HORIZON`] vista.
+///
+/// `SystemTime` es reloj de pared y puede saltar (ajuste NTP o cambio manual).
+/// La decisión compara un instante absoluto (el reset) contra
+/// [`QUOTA_RESET_HORIZON`] en lugar de medir un intervalo; las dos lecturas de
+/// reloj están separadas por microsegundos y la función se reevalúa en cada
+/// respuesta, así que un salto solo puede afectar a esa ventana y no invalida
+/// la heurística.
 fn headers_show_daily_exhaustion(headers: &HeaderMap, reset_ms: Option<u64>) -> bool {
     let remaining_zero = headers
         .get("x-ratelimit-remaining")
