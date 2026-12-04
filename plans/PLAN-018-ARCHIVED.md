@@ -23,7 +23,7 @@ Fuera de alcance: comportamiento del gate, `MAX_QUOTA_GATE`, rotación, configur
 - [x] GREEN: helpers + envoltorios; 210 tests previos intactos y en verde.
 - [x] REFACTOR: comentario NTP, revisión de imports, `fmt` + `clippy -D warnings`.
 - [x] DOCS: `docs/quota-gate-clock-hygiene.md`.
-- [ ] CIERRE: `openspec validate --strict`, `@rust-reviewer`, rama `feature/quota-gate-clock-hygiene`, PR a `development`, archivar change y plan.
+- [x] CIERRE: `openspec validate --strict`, `@rust-reviewer`, rama `feature/quota-gate-clock-hygiene`, PR a `development`, archivar change y plan.
 
 ## Verificación
 

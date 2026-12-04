@@ -30,7 +30,7 @@
 
 ### 4. CIERRE
 
-- [ ] **Cierre 4.1**: `openspec validate quota-gate-clock-hygiene --strict`.
-- [ ] **Cierre 4.2**: auditoría `@rust-reviewer`.
-- [ ] **Cierre 4.3**: rama `feature/quota-gate-clock-hygiene` desde `development`, commits gitmoji, PR a `development` con `Refs: #49`.
-- [ ] **Cierre 4.4**: tras merge, `openspec archive quota-gate-clock-hygiene` y `plans/PLAN-018.md` → `plans/PLAN-018-ARCHIVED.md`.
+- [x] **Cierre 4.1**: `openspec validate quota-gate-clock-hygiene --strict`.
+- [x] **Cierre 4.2**: auditoría `@rust-reviewer`.
+- [x] **Cierre 4.3**: rama `feature/quota-gate-clock-hygiene` desde `development`, commits gitmoji, PR a `development` con `Refs: #49`.
+- [x] **Cierre 4.4**: tras merge, `openspec archive quota-gate-clock-hygiene` y `plans/PLAN-018.md` → `plans/PLAN-018-ARCHIVED.md`.
