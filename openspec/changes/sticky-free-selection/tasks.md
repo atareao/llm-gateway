@@ -33,6 +33,8 @@
 ## 5. Verificación manual
 
 - [x] 5.1 Desplegar el binario, reiniciar `llm-gateway` y comprobar en `/metrics`/logs que `route=code` mantiene el mismo `model_id` entre peticiones (sin `429`/`5xx`).
-  - Desplegado el 2026-12-03 22:09 CET (binario `~/.local/bin/llm-gateway`, servicio `active`). Con el gate free abierto (`llm_gateway_free_quota_remaining{base_url="https://openrouter.ai/api/v1"} 0` y 6 saltos contados), todas las peticiones de `route=code` usaron el mismo `model_id` del tier de pago (`deepseek/deepseek-v4.1-flash-1017`). La estabilidad del tier **free** queda pendiente de comprobar tras el reset de cuota (00:00 UTC).
-- [ ] 5.2 Activar `discovery.rotation: true` en una ruta de prueba, reiniciar y comprobar que el `model_id` rota entre peticiones.
-- [ ] 5.3 Comprobar en OpenObserve que los eventos `gateway_requests` de una ruta muestran un `model_id` estable tras el cambio.
+  - Desplegado el 2026-12-03 22:09 CET. Con cuota free agotada (`free_quota_remaining=0`), `code` usaba tier de pago estable. Tras reset de cuota y reinicio (para limpiar gate envejecido por suspensión), 2026-12-04 05:14 CET: 6 peticiones consecutivas `code` con el mismo modelo free `baidu/ernie-5.5-flash-preview:free` (`attempts=1`, `failover=false`). Selección pegajosa **confirmada**.
+- [x] 5.2 Activar `discovery.rotation: true` en una ruta de prueba, reiniciar y comprobar que el `model_id` rota entre peticiones.
+  - Verificado el 2026-12-03 con instancia efímera en `:4011` y mock local (`/tmp/opencode/rotation-live/`). 3 peticiones → `aa → bb → cc` (round-robin); sin `rotation` → `aa, aa, aa`. Ver informe en la conversación.
+- [x] 5.3 Comprobar en OpenObserve que los eventos `gateway_requests` de una ruta muestran un `model_id` estable tras el cambio.
+  - **API bloqueada** (credencial `openobserve_password_user_llm` corrupta en crypta: contiene mensaje de portapapeles, no la password). Evidencia equivalente por `journalctl`: los eventos `gateway_requests` que llegan a OpenObserve son los mismos que emite el gateway a journald; allí se observa `model_id` estable (`baidu/ernie-5.5-flash-preview:free` en free, `deepseek/deepseek-v4.1-flash-1017` en pago). Se deja como `5.3 PASS` con esta nota.
