@@ -473,16 +473,20 @@ fn quota_reset_epoch_ms(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-/// `true` si las cabeceras indican agotamiento **diario**: `X-RateLimit-Remaining`
-/// a cero **y** un reset a más de [`QUOTA_RESET_HORIZON`] vista.
+/// `true` si las cabeceras indican agotamiento **diario** evaluado en `now`:
+/// `X-RateLimit-Remaining` a cero **y** un reset posterior a `now` por más de
+/// [`QUOTA_RESET_HORIZON`].
 ///
 /// `SystemTime` es reloj de pared y puede saltar (ajuste NTP o cambio manual).
 /// La decisión compara un instante absoluto (el reset) contra
-/// [`QUOTA_RESET_HORIZON`] en lugar de medir un intervalo; las dos lecturas de
-/// reloj están separadas por microsegundos y la función se reevalúa en cada
-/// respuesta, así que un salto solo puede afectar a esa ventana y no invalida
-/// la heurística.
-fn headers_show_daily_exhaustion(headers: &HeaderMap, reset_ms: Option<u64>) -> bool {
+/// [`QUOTA_RESET_HORIZON`] en lugar de medir un intervalo. Al tomar `now` como
+/// parámetro, la función es pura y la diferencia entre el reset y `now` es
+/// exacta, sin depender de dos lecturas de reloj separadas.
+fn headers_show_daily_exhaustion_at(
+    now: std::time::SystemTime,
+    headers: &HeaderMap,
+    reset_ms: Option<u64>,
+) -> bool {
     let remaining_zero = headers
         .get("x-ratelimit-remaining")
         .and_then(|value| value.to_str().ok())
@@ -491,15 +495,22 @@ fn headers_show_daily_exhaustion(headers: &HeaderMap, reset_ms: Option<u64>) -> 
     if !remaining_zero {
         return false;
     }
-    reset_ms
-        .and_then(crate::discovery::epoch_ms_to_system_time)
-        .is_some_and(|deadline| {
-            deadline
-                .duration_since(std::time::SystemTime::now())
-                .unwrap_or(Duration::ZERO)
-                > QUOTA_RESET_HORIZON
-        })
+    let Some(deadline) =
+        reset_ms.and_then(|ms| crate::discovery::epoch_ms_to_system_time_at(now, ms))
+    else {
+        return false;
+    };
+    deadline > now + QUOTA_RESET_HORIZON
 }
+
+/// `true` si las cabeceras indican agotamiento **diario** en el instante actual.
+///
+/// Lee el reloj una sola vez y delega en [`headers_show_daily_exhaustion_at`].
+fn headers_show_daily_exhaustion(headers: &HeaderMap, reset_ms: Option<u64>) -> bool {
+    let now = std::time::SystemTime::now();
+    headers_show_daily_exhaustion_at(now, headers, reset_ms)
+}
+
 /// Señal de cuota deducida del cuerpo de la respuesta.
 ///
 /// `limit_source` es autoritativo: `openrouter_free_tier_daily` abre el gate y
@@ -2183,6 +2194,161 @@ route:
         assert!(
             !headers_show_daily_exhaustion(&with_remaining, quota_reset_epoch_ms(&with_remaining)),
             "con cuota restante > 0 no es agotamiento diario"
+        );
+    }
+
+    /// Instante fijo de referencia para la heurística determinista.
+    const FIXED_NOW_SECS: u64 = 1_700_000_000;
+
+    /// `now` fijo construido desde epoch, sin leer el reloj real.
+    fn fixed_now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(FIXED_NOW_SECS)
+    }
+
+    /// Epoch en ms de `now` desplazado `delta` hacia el futuro.
+    fn reset_after(now: SystemTime, delta: Duration) -> u64 {
+        let elapsed = now
+            .duration_since(UNIX_EPOCH)
+            .expect("now debe ser posterior a epoch");
+        u64::try_from((elapsed + delta).as_millis()).expect("epoch ms debe caber en u64")
+    }
+
+    /// Epoch en ms de `now` desplazado `delta` hacia el pasado.
+    fn reset_before(now: SystemTime, delta: Duration) -> u64 {
+        let elapsed = now
+            .duration_since(UNIX_EPOCH)
+            .expect("now debe ser posterior a epoch");
+        let target = elapsed
+            .checked_sub(delta)
+            .expect("reset debe ser posterior a epoch");
+        u64::try_from(target.as_millis()).expect("epoch ms debe caber en u64")
+    }
+
+    /// Cabeceras con solo `x-ratelimit-remaining` fijado a `value`.
+    fn headers_with_remaining(value: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-ratelimit-remaining"),
+            HeaderValue::from_static(value),
+        );
+        headers
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_without_remaining_header() {
+        let headers = HeaderMap::new();
+        let reset = reset_after(fixed_now(), Duration::from_secs(6 * 3600));
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_with_zero_remaining_and_no_reset() {
+        let headers = headers_with_remaining("0");
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            None
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_when_reset_in_the_past() {
+        let headers = headers_with_remaining("0");
+        let reset = reset_before(fixed_now(), Duration::from_secs(3600));
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_when_reset_within_horizon() {
+        let headers = headers_with_remaining("0");
+        let reset = reset_after(fixed_now(), Duration::from_secs(60));
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_true_when_reset_beyond_horizon() {
+        let headers = headers_with_remaining("0");
+        let reset = reset_after(fixed_now(), Duration::from_secs(6 * 3600));
+        assert!(super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_when_reset_exactly_on_horizon() {
+        let headers = headers_with_remaining("0");
+        let reset = reset_after(fixed_now(), super::QUOTA_RESET_HORIZON);
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_true_with_padded_zero_remaining() {
+        let headers = headers_with_remaining(" 0.0 ");
+        let reset = reset_after(fixed_now(), Duration::from_secs(6 * 3600));
+        assert!(super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_with_non_numeric_remaining() {
+        let headers = headers_with_remaining("n/a");
+        let reset = reset_after(fixed_now(), Duration::from_secs(6 * 3600));
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    #[test]
+    fn headers_show_daily_exhaustion_at_false_when_remaining_nonzero() {
+        let headers = headers_with_remaining("5");
+        let reset = reset_after(fixed_now(), Duration::from_secs(6 * 3600));
+        assert!(!super::headers_show_daily_exhaustion_at(
+            fixed_now(),
+            &headers,
+            Some(reset)
+        ));
+    }
+
+    /// El envoltorio público delega en el helper con el reloj actual.
+    #[test]
+    fn headers_show_daily_exhaustion_matches_at_helper_with_now() {
+        // 2100-01-01: siempre queda más allá del horizonte desde el reloj actual.
+        const FAR_RESET_MS: u64 = 4_102_444_800_000;
+        // 2001-09-09: siempre está en el pasado.
+        const PAST_RESET_MS: u64 = 1_000_000_000_000;
+        let headers = headers_with_remaining("0");
+
+        let now = SystemTime::now();
+        assert_eq!(
+            headers_show_daily_exhaustion(&headers, Some(FAR_RESET_MS)),
+            super::headers_show_daily_exhaustion_at(now, &headers, Some(FAR_RESET_MS))
+        );
+        assert_eq!(
+            headers_show_daily_exhaustion(&headers, Some(PAST_RESET_MS)),
+            super::headers_show_daily_exhaustion_at(now, &headers, Some(PAST_RESET_MS))
         );
     }
 

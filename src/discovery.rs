@@ -253,7 +253,7 @@ fn next_utc_midnight_at(now: SystemTime) -> SystemTime {
 ///
 /// Devuelve `None` si el instante ya pasó: un reset en el pasado no debe abrir
 /// el gate.
-fn epoch_ms_to_system_time_at(now: SystemTime, epoch_ms: u64) -> Option<SystemTime> {
+pub(crate) fn epoch_ms_to_system_time_at(now: SystemTime, epoch_ms: u64) -> Option<SystemTime> {
     let target = UNIX_EPOCH + Duration::from_millis(epoch_ms);
     (target > now).then_some(target)
 }
@@ -277,11 +277,6 @@ fn quota_deadline_at(now: SystemTime, reset_epoch_ms: Option<u64>) -> Option<Sys
 /// el gate.
 pub fn epoch_ms_to_system_time(epoch_ms: u64) -> Option<SystemTime> {
     epoch_ms_to_system_time_at(SystemTime::now(), epoch_ms)
-}
-
-/// Próximo `00:00 UTC` como [`SystemTime`].
-pub fn next_utc_midnight_system_time() -> SystemTime {
-    next_utc_midnight_at(SystemTime::now())
 }
 
 /// Deadline T del gate de cuota free.
@@ -2589,21 +2584,6 @@ route:
         // Pasado: 1 hora atrás
         let past_ms = now_ms.saturating_sub(3_600_000);
         assert_eq!(epoch_ms_to_system_time(past_ms), None, "pasado -> None");
-    }
-
-    /// Scenario: next_utc_midnight_system_time devuelve SystemTime > ahora.
-    #[test]
-    fn next_utc_midnight_system_time_is_future() {
-        let midnight = next_utc_midnight_system_time();
-        let now = std::time::SystemTime::now();
-        assert!(midnight > now, "medianoche debe ser futura");
-
-        // Verificar que es 00:00 UTC (aproximadamente)
-        let delta = midnight.duration_since(now).expect("midnight > now");
-        assert!(
-            delta <= Duration::from_secs(24 * 3600),
-            "medianoche dentro de 24h"
-        );
     }
 
     /// Scenario: open_quota_gate acepta SystemTime y quota_gate_open compara contra SystemTime::now().
