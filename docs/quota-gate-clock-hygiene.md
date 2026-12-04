@@ -21,7 +21,7 @@ El deadline se calcula ahora en funciones puras que reciben el instante de refer
 | `epoch_ms_to_system_time_at(now, epoch_ms)` | `Some(target)` si es futuro respecto a `now`; si no, `None` |
 | `quota_deadline_at(now, reset_epoch_ms)` | valida el reset, aplica fallback de medianoche y acota a `MAX_QUOTA_GATE` |
 
-Los envoltorios públicos conservan su firma y leen el reloj **una sola vez**:
+Los envoltorios públicos conservan su firma y leen el reloj **una sola vez** *(estado tras #49; `next_utc_midnight_system_time` se retiró en #51 — ver [proxy-headers-daily-exhaustion-at](proxy-headers-daily-exhaustion-at.md))*:
 
 ```rust
 pub fn epoch_ms_to_system_time(epoch_ms: u64) -> Option<SystemTime> {
@@ -55,5 +55,5 @@ Nada especial: `cargo build --release` y copiar el binario a `~/.local/bin/llm-g
 
 ## Follow-ups
 
-- `next_utc_midnight_system_time()` queda sin uso interno (solo lo referencia su test); se mantiene como API pública. Evaluar su retirada en un change futuro.
-- `headers_show_daily_exhaustion` sigue haciendo dos lecturas de reloj separadas por microsegundos; extraer un `_at(now, …)` determinista queda como mejora futura.
+- ~~`next_utc_midnight_system_time()` queda sin uso interno (solo lo referencia su test); se mantiene como API pública. Evaluar su retirada en un change futuro.~~ ✅ RESUELTO (#51, [proxy-headers-daily-exhaustion-at](proxy-headers-daily-exhaustion-at.md)): API retirada.
+- ~~`headers_show_daily_exhaustion` sigue haciendo dos lecturas de reloj separadas por microsegundos; extraer un `_at(now, …)` determinista queda como mejora futura.~~ ✅ RESUELTO (#51, [proxy-headers-daily-exhaustion-at](proxy-headers-daily-exhaustion-at.md)): helper `_at` con reloj inyectado.
