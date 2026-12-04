@@ -240,26 +240,48 @@ pub async fn fetch_free_quota(
     Ok(free_quota_remaining(&body))
 }
 
+/// Próximo `00:00 UTC` calculado a partir de `now`.
+fn next_utc_midnight_at(now: SystemTime) -> SystemTime {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let delta = SECS_PER_DAY - (secs % SECS_PER_DAY);
+    now + Duration::from_secs(delta)
+}
+
+/// Convierte `epoch_ms` a [`SystemTime`] tomando `now` como referencia.
+///
+/// Devuelve `None` si el instante ya pasó: un reset en el pasado no debe abrir
+/// el gate.
+fn epoch_ms_to_system_time_at(now: SystemTime, epoch_ms: u64) -> Option<SystemTime> {
+    let target = UNIX_EPOCH + Duration::from_millis(epoch_ms);
+    (target > now).then_some(target)
+}
+
+/// Deadline del gate de cuota free calculado íntegramente a partir de `now`.
+///
+/// Usa `reset_epoch_ms` (epoch en ms) si es futuro; si falta, el siguiente
+/// `00:00 UTC`. Un reset en el pasado devuelve `None` (no abre el gate). El
+/// resultado se acota a [`MAX_QUOTA_GATE`].
+fn quota_deadline_at(now: SystemTime, reset_epoch_ms: Option<u64>) -> Option<SystemTime> {
+    let deadline = match reset_epoch_ms {
+        Some(ms) => epoch_ms_to_system_time_at(now, ms)?,
+        None => next_utc_midnight_at(now),
+    };
+    Some(deadline.min(now + MAX_QUOTA_GATE))
+}
+
 /// Convierte un epoch UTC en milisegundos a un [`SystemTime`] futuro.
 ///
 /// Devuelve `None` si el instante ya pasó: un reset en el pasado no debe abrir
 /// el gate.
 pub fn epoch_ms_to_system_time(epoch_ms: u64) -> Option<SystemTime> {
-    let target = UNIX_EPOCH + Duration::from_millis(epoch_ms);
-    let now = SystemTime::now();
-    if target <= now {
-        return None;
-    }
-    Some(target)
+    epoch_ms_to_system_time_at(SystemTime::now(), epoch_ms)
 }
 
 /// Próximo `00:00 UTC` como [`SystemTime`].
 pub fn next_utc_midnight_system_time() -> SystemTime {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let delta = SECS_PER_DAY - (secs % SECS_PER_DAY);
-    SystemTime::now() + Duration::from_secs(delta)
+    next_utc_midnight_at(SystemTime::now())
 }
 
 /// Deadline T del gate de cuota free.
@@ -268,16 +290,9 @@ pub fn next_utc_midnight_system_time() -> SystemTime {
 /// `00:00 UTC`. Un reset en el pasado devuelve `None` (no abre el gate). El
 /// resultado se acota a [`MAX_QUOTA_GATE`].
 pub fn quota_deadline(reset_epoch_ms: Option<u64>) -> Option<SystemTime> {
-    let now = SystemTime::now();
-    let deadline = match reset_epoch_ms {
-        Some(ms) => epoch_ms_to_system_time(ms)?,
-        None => next_utc_midnight_system_time(),
-    };
-    if deadline <= now {
-        return None;
-    }
-    Some(deadline.min(now + MAX_QUOTA_GATE))
+    quota_deadline_at(SystemTime::now(), reset_epoch_ms)
 }
+
 /// Instantánea de la caché: catálogo y momento de captura.
 struct Snapshot {
     models: Arc<Vec<ModelEntry>>,
@@ -1422,18 +1437,6 @@ impl Registry {
             && self.quota_gate_open()
     }
 
-    /// Abre el gate global de cuota free hasta `deadline`.
-    ///
-    /// No hace nada si ningún backend respeta la cuota o si `deadline` ya venció.
-    /// El deadline se acota a [`MAX_QUOTA_GATE`].
-    ///
-    /// Política deliberada de «conservar el deadline más lejano»: si el gate ya
-    /// está abierto, un `429` con un deadline anterior **no** lo acorta. Un mismo
-    /// agotamiento puede llegar por varias rutas y `base_url` con resets
-    /// ligeramente distintos; acortar por el primero en llegar cerraría el gate
-    /// antes de que la cuota se recupere de verdad, así que se conserva el
-    /// vencimiento más lejano. El sondeo es quien puede cerrarlo antes (ver
-    /// [`Registry::close_quota_gate`]).
     /// Abre el gate global de cuota free hasta `deadline`.
     ///
     /// No hace nada si ningún backend respeta la cuota o si `deadline` ya venció.
@@ -4157,6 +4160,121 @@ route:
             fnum(allowlist),
             57_500.0,
             "0.75·50000 + 0.25·80000 = 57500:\n{allowlist}"
+        );
+    }
+
+    // --- Higiene del reloj en el gate de cuota (deterministas) ---
+
+    /// Epoch en milisegundos de un instante de prueba fijo.
+    fn epoch_ms_at(t: SystemTime) -> u64 {
+        u64::try_from(
+            t.duration_since(UNIX_EPOCH)
+                .expect("instante de prueba posterior a 1970")
+                .as_millis(),
+        )
+        .expect("epoch en ms cabe en u64")
+    }
+
+    /// Scenario: Fallback de medianoche acotado a 24 horas.
+    #[test]
+    fn next_utc_midnight_at_is_future_and_within_24h() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let midnight = next_utc_midnight_at(now);
+        assert!(midnight > now, "la medianoche debe ser futura");
+        assert!(
+            midnight.duration_since(now).expect("midnight > now") <= MAX_QUOTA_GATE,
+            "la medianoche debe caer dentro de 24 h"
+        );
+    }
+
+    /// Scenario: Fallback de medianoche acotado a 24 horas (borde exacto).
+    #[test]
+    fn next_utc_midnight_at_matches_utc_boundary() {
+        // 2026-12-04T23:59:30Z -> 2026-12-05T00:00:00Z (30 s después).
+        let now = UNIX_EPOCH + Duration::from_secs(1_796_428_770);
+        let expected = UNIX_EPOCH + Duration::from_secs(1_796_428_800);
+        assert_eq!(
+            next_utc_midnight_at(now),
+            expected,
+            "el siguiente corte debe ser 00:00 UTC"
+        );
+    }
+
+    /// Scenario: Fallback de medianoche acotado a 24 horas (medianoche exacta).
+    #[test]
+    fn next_utc_midnight_at_exact_boundary_adds_full_day() {
+        // 20_792 días desde la epoch = 2026-12-04T00:00:00Z (medianoche exacta).
+        let now = UNIX_EPOCH + Duration::from_secs(20_792 * 86_400);
+        assert_eq!(
+            next_utc_midnight_at(now),
+            now + Duration::from_secs(86_400),
+            "en medianoche exacta el siguiente corte es 24 h después"
+        );
+    }
+
+    /// Scenario: Reset futuro se respeta y se acota.
+    #[test]
+    fn quota_deadline_at_respects_future_reset() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let reset_ms = epoch_ms_at(now) + 2 * 3_600_000;
+        assert_eq!(
+            quota_deadline_at(now, Some(reset_ms)),
+            Some(now + Duration::from_secs(7_200)),
+            "un reset futuro de 2 h fija el deadline"
+        );
+    }
+
+    /// Scenario: Reset a más de 24 horas se acota a MAX_QUOTA_GATE.
+    #[test]
+    fn quota_deadline_at_caps_at_max() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let reset_ms = epoch_ms_at(now) + 30 * 3_600_000;
+        assert_eq!(
+            quota_deadline_at(now, Some(reset_ms)),
+            Some(now + MAX_QUOTA_GATE),
+            "un reset de 30 h se acota a 24 h"
+        );
+    }
+
+    /// Scenario: Reset en el pasado no abre el gate.
+    #[test]
+    fn quota_deadline_at_rejects_past_reset() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let reset_ms = epoch_ms_at(now).saturating_sub(3_600_000);
+        assert!(
+            quota_deadline_at(now, Some(reset_ms)).is_none(),
+            "un reset en el pasado no abre el gate"
+        );
+    }
+
+    /// Scenario: Ausencia de reset usa la medianoche UTC.
+    #[test]
+    fn quota_deadline_at_none_uses_midnight() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            quota_deadline_at(now, None),
+            Some(next_utc_midnight_at(now)),
+            "sin reset se usa el siguiente 00:00 UTC"
+        );
+    }
+
+    /// Scenario: Reset en el pasado no abre el gate.
+    #[test]
+    fn epoch_ms_to_system_time_at_handles_past_future() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let future_ms = epoch_ms_at(now) + 3_600_000;
+        assert_eq!(
+            epoch_ms_to_system_time_at(now, future_ms),
+            Some(now + Duration::from_secs(3_600)),
+            "un epoch futuro -> Some"
+        );
+
+        let past_ms = epoch_ms_at(now) - 3_600_000;
+        assert_eq!(
+            epoch_ms_to_system_time_at(now, past_ms),
+            None,
+            "un epoch pasado -> None"
         );
     }
 }
