@@ -763,19 +763,37 @@ El gateway SHALL clasificar cada modelo free elegible en los perfiles `architect
 
 ### Requirement: Expansión y rotación de backends dinámicos
 
-En cada petición, el gateway SHALL expandir cada `Backend` de tipo `openrouter_free` a la lista de modelos concretos clasificados para su perfil, en la misma posición que ocupa dentro de la ruta, SHALL excluir los modelos en blacklist y SHALL aplicar rotación round-robin entre peticiones sucesivas, de modo que el orden de expansión avance en cada petición. El candidato resultante SHALL ser una estructura ligera que contenga únicamente el índice de slot, `model`, `base_url`, `timeout_ms`, `api_key_env` y el cooldown de blacklist aplicable; la expansión no SHALL clonar el `Backend` completo (ni `discovery`, ni `overrides`, ni `warmup`). La resolución del modelo, la cabecera de autenticación, el timeout y el marcado en blacklist SHALL producir exactamente los mismos valores que antes del cambio.
+En cada petición, el gateway SHALL expandir cada `Backend` de tipo `openrouter_free` a la lista de modelos concretos clasificados para su perfil, en la misma posición que ocupa dentro de la ruta, y SHALL excluir los modelos en blacklist. Por defecto (`discovery.rotation` ausente o `false`), el gateway SHALL aplicar selección pegajosa: SHALL mantener como primer candidato el modelo elegido en la expansión anterior de ese `(route, backend)` mientras siga siendo elegible (presente en el catálogo y no en blacklist); si no hay estado previo o el modelo pegajoso deja de ser elegible, SHALL elegir el primer modelo de la clasificación y SHALL mantenerlo. El resto de modelos elegibles SHALL seguir en el orden de la clasificación como cadena de failover. Con `discovery.rotation: true`, el gateway SHALL aplicar rotación round-robin entre peticiones sucesivas, de modo que el orden de expansión avance en cada petición. El candidato resultante SHALL ser una estructura ligera que contenga únicamente el índice de slot, `model`, `base_url`, `timeout_ms`, `api_key_env` y el cooldown de blacklist aplicable; la expansión no SHALL clonar el `Backend` completo (ni `discovery`, ni `overrides`, ni `warmup`). La resolución del modelo, la cabecera de autenticación, el timeout y el marcado en blacklist SHALL producir exactamente los mismos valores que antes del cambio.
 
 **Scenarios:**
+
+#### Scenario: Selección pegajosa por defecto
+- **GIVEN** una ruta con un backend `openrouter_free`, varios modelos elegibles y `discovery.rotation` ausente o `false`
+- **WHEN** llegan peticiones sucesivas sin que el modelo elegido deje de ser elegible
+- **THEN** todas las expansiones devuelven el mismo primer candidato (el primero de la clasificación)
+- **AND** el resto de elegibles sigue en el orden de la clasificación como failover
+
+#### Scenario: Rotación round-robin
+- **GIVEN** una ruta con un backend `openrouter_free`, varios modelos elegibles y `discovery.rotation: true` (rotación opt-in)
+- **WHEN** llegan peticiones sucesivas
+- **THEN** el primer modelo de la lista rota de forma round-robin entre peticiones
+
+#### Scenario: Cambio de pegajoso por blacklist
+- **GIVEN** un modelo pegajoso `A` que pasa a estar blacklisted
+- **WHEN** se expande el backend dinámico
+- **THEN** el primer candidato pasa a ser el primer elegible `B`
+- **AND** las expansiones sucesivas mantienen `B` mientras siga elegible
+
+#### Scenario: Cambio de pegajoso por baja del catálogo
+- **GIVEN** un modelo pegajoso `A` que desaparece del catálogo tras un refresco
+- **WHEN** se expande el backend dinámico
+- **THEN** el primer candidato pasa a ser el primer elegible `B`
+- **AND** las expansiones sucesivas mantienen `B` mientras siga elegible
 
 #### Scenario: Expansión en posición
 - **GIVEN** una ruta con un backend dinámico entre dos backends estáticos
 - **WHEN** se resuelve la ruta
 - **THEN** los modelos expandidos aparecen entre el primero y el último backend estático
-
-#### Scenario: Rotación round-robin
-- **GIVEN** una ruta con un backend dinámico y varios modelos elegibles
-- **WHEN** llegan peticiones sucesivas
-- **THEN** el primer modelo de la lista rota de forma round-robin entre peticiones
 
 #### Scenario: Exclusión de blacklist
 - **GIVEN** un modelo marcado en blacklist
@@ -992,7 +1010,7 @@ El gateway SHALL soportar un backend dinámico de pago declarado con `kind: open
 
 Para ser elegible, un modelo SHALL: coincidir con al menos un patrón de `discovery.allow`; soportar tool-calling (declarar `tools` y `tool_choice` en `supported_parameters`); tener precio estrictamente positivo (`pricing.prompt > 0` o `pricing.completion > 0`), lo que SHALL excluir el tier free; tener `context_length >= min_context`; y no ser un modelo `:batch`.
 
-El gateway SHALL ordenar los elegibles por precio ascendente usando `blend = 0.75 · pricing.prompt + 0.25 · pricing.completion`, con desempate por `context_length` descendente y `id` ascendente. El primer candidato SHALL ser el modelo elegido y el resto SHALL ser el orden de failover. A diferencia de `openrouter_free`, el backend `openrouter_paid` SHALL NOT aplicar rotación round-robin.
+El gateway SHALL ordenar los elegibles por precio ascendente usando `blend = 0.75 · pricing.prompt + 0.25 · pricing.completion`, con desempate por `context_length` descendente y `id` ascendente. El primer candidato SHALL ser el modelo elegido y el resto SHALL ser el orden de failover. El backend `openrouter_paid` SHALL NOT aplicar rotación round-robin en ningún caso.
 
 **Scenarios:**
 
