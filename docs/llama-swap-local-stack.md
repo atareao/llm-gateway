@@ -122,6 +122,11 @@ Los quadlets están enlazados en `~/.config/containers/systemd/` con
 - `llama-embed` ocupa ~0,75 GB de VRAM de forma permanente; con `qwen4` hay
   margen, pero no para dos modelos grandes a la vez.
 
-## Follow-ups
+## Monitorización y alertas
 
-- Alertas sobre `/metrics` (modelo cargado, VRAM, swaps).
+`llama/llama-swap-alert.{sh,service,timer}` (repo `podman-quadlets`) vigila
+`/metrics` y `/v1/models` cada 5 minutos: caída del servicio, VRAM alta sostenida,
+swap en el host, temperatura, modelo cargado más allá del TTL y reinicio del contenedor.
+Notifica por `notify-send`/`journal`, con `NTFY_URL` opcional. Estado en
+`~/.local/state/llama-swap-alert/state.json`; instalación y umbrales en
+`llama/README.md` de `podman-quadlets`.
