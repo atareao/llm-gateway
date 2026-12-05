@@ -98,7 +98,7 @@ Formato: `llama-swap: <id> — <detalle>` (p. ej. `llama-swap: vram_high — GPU
 - [x] 2. RED: escribir `llama/test-alert.sh` con casos: ok (sin alarmas), vram_high (1 lectura no alarma, 3 sí), swap, gpu_temp, model_stuck, down (reintentos), restarted, dedup (2ª ejecución no repite), re-armado tras recuperar, `--reset-state`, JSON inválido -> exit 3. Ejecutar `bash llama/test-alert.sh`: debe fallar por script inexistente.
 - [x] 3. GREEN: implementar `llama-swap-alert.sh` mínimo hasta que `bash llama/test-alert.sh` pase entero.
 - [x] 4. REFACTOR: `shellcheck llama/llama-swap-alert.sh llama/test-alert.sh` sin warnings; `bash -n` en ambos; estado atómico y sin `rm -rf` sobre rutas variables.
-- [x] 5. Unidades systemd: `llama-swap-alert.service` + `.timer`, symlinks en `~/.config/containers/systemd/`, `systemctl --user daemon-reload && systemctl --user enable --now llama-swap-alert.timer`.
+- [x] 5. Unidades systemd: `llama-swap-alert.service` + `.timer`, symlinks en `~/.config/systemd/user/`, `systemctl --user daemon-reload && systemctl --user enable --now llama-swap-alert.timer`.
 - [x] 6. Verificación real: `systemctl --user start llama-swap-alert.service` en estado sano (sin notificación); fixture degradado temporal (`LLAMA_SWAP_TEST_FIXTURES`) -> exactamente una notificación.
 - [x] 7. Docs: `llama/README.md` (instalación, umbrales, silenciar con `systemctl --user stop llama-swap-alert.timer`) y `docs/llama-swap-local-stack.md` (quitar el follow-up, enlazar al README).
 - [x] 8. Commit gitmoji (`✨ feat(llama): ...`) + PR a `main`; actualizar `HANDOFF.md` (pendiente 2 cerrado).
