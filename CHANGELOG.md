@@ -1,4 +1,18 @@
 # Changelog
+## [0.6.1] - 2026-12-05
+
+### Documentation
+
+- *(local)* Backend local sobre llama-swap y plan del cambio (#57)
+- *(local)* Retirada de Ollama con embeddings dedicados (#58)
+- Alertas de llama-swap (PLAN-023) y archivo de planes cerrados
+- Ruta correcta de las unidades de alertas
+
+### Miscellaneous Tasks
+
+- *(openspec)* Archivar retire-ollama-phase2 y cerrar PLAN-022 (#58)
+- Archivar PLAN-023 (alertas llama-swap)
+- Corregir PLAN-023 archivado
 ## [0.6.0] - 2026-12-05
 
 ### Bug Fixes
