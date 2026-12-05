@@ -1,4 +1,4 @@
-# PLAN-021: Alertas sobre métricas de llama-swap
+# PLAN-023: Alertas sobre métricas de llama-swap
 
 Estado: **completado** 2026-12-05. Implementado en atareao/podman-quadlets#4, documentado en atareao/llm-gateway#61.
 Issue: https://github.com/atareao/podman-quadlets/issues/3
