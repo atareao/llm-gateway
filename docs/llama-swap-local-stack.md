@@ -125,8 +125,10 @@ Los quadlets están enlazados en `~/.config/containers/systemd/` con
 ## Monitorización y alertas
 
 `llama/llama-swap-alert.{sh,service,timer}` (repo `podman-quadlets`) vigila
-`/metrics` y `/v1/models` cada 5 minutos: caída del servicio, VRAM alta sostenida,
-swap en el host, temperatura, modelo cargado más allá del TTL y reinicio del contenedor.
-Notifica por `notify-send`/`journal`, con `NTFY_URL` opcional. Estado en
-`~/.local/state/llama-swap-alert/state.json`; instalación y umbrales en
-`llama/README.md` de `podman-quadlets`.
+`/metrics`, `/v1/models` y `/api/metrics/activity` cada 5 minutos: caída del servicio,
+VRAM alta sostenida (`ALERT_VRAM_PCT=92`), swap en el host, temperatura, modelo cargado
+sin actividad real más de `ALERT_LOADED_MAX_SECONDS=1800` (última fila de actividad por
+modelo; si no hay filas, usa el instante en que el script lo vio cargado) y reinicio del
+contenedor. Notifica al `journal` siempre (`notify-send` como extra), con `NTFY_URL`
+opcional. Estado en `~/.local/state/llama-swap-alert/state.json`; instalación y umbrales
+en `llama/README.md` de `podman-quadlets`.
