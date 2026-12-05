@@ -1271,3 +1271,120 @@ route:
         "cada modelo solapado debe aparecer una sola vez"
     );
 }
+
+/// Scenario (fix-403-failover-free-tier): un 403 del tier free (indisponibilidad
+/// regional) hace failover al fallback estático en vez de devolverse al cliente.
+#[tokio::test]
+async fn free_tier_403_fails_over_to_static_fallback() {
+    let (base, mock) = spawn_openrouter(one_model_catalog()).await;
+    mock.set("dyn/aa:free", StatusCode::FORBIDDEN);
+    mock.set("paid/model", StatusCode::OK);
+
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "{key_env}"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: {cooldown}
+      - base_url: "{base}"
+        model: "paid/model"
+        api_key_env: "{key_env}"
+"#;
+    let gateway = spawn_gateway(yaml, &base, 60_000).await;
+
+    let response = chat(&gateway, "free-code").await;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "un 403 del tier free debe hacer failover, no devolverse al cliente"
+    );
+    assert!(
+        backend_header(&response).contains("paid/model"),
+        "debe servirse con el fallback estático, got: {}",
+        backend_header(&response)
+    );
+}
+
+/// Scenario (fix-403-failover-free-tier): un 403 del tier free blacklistea el
+/// modelo, así una segunda petición no vuelve a intentarlo (va directa al
+/// fallback).
+#[tokio::test]
+async fn free_tier_403_blacklists_model() {
+    let (base, mock) = spawn_openrouter(one_model_catalog()).await;
+    mock.set("dyn/aa:free", StatusCode::FORBIDDEN);
+    mock.set("paid/model", StatusCode::OK);
+
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "{key_env}"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: {cooldown}
+      - base_url: "{base}"
+        model: "paid/model"
+        api_key_env: "{key_env}"
+"#;
+    let gateway = spawn_gateway(yaml, &base, 60_000).await;
+
+    assert_eq!(
+        chat(&gateway, "free-code").await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        mock.count("dyn/aa:free"),
+        1,
+        "el modelo free con 403 debe intentarse una sola vez"
+    );
+    assert_eq!(
+        chat(&gateway, "free-code").await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        mock.count("dyn/aa:free"),
+        1,
+        "tras el 403 el modelo free queda blacklisteado y no se reintenta"
+    );
+}
+
+/// Scenario (fix-403-failover-free-tier): un 403 de un backend estático NO hace
+/// failover (se devuelve al cliente); el 403 solo es reintentable en el tier
+/// free.
+#[tokio::test]
+async fn static_backend_403_does_not_fail_over() {
+    let (base, mock) = spawn_openrouter(one_model_catalog()).await;
+    mock.set("static/first", StatusCode::FORBIDDEN);
+    mock.set("static/last", StatusCode::OK);
+
+    let yaml = r#"
+route:
+  - name: static-only
+    backend:
+      - base_url: "{base}"
+        model: "static/first"
+      - base_url: "{base}"
+        model: "static/last"
+"#;
+    let gateway = spawn_gateway(yaml, &base, 60_000).await;
+
+    let response = chat(&gateway, "static-only").await;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "un 403 de un backend estático se devuelve al cliente sin failover"
+    );
+    assert_eq!(
+        mock.count("static/last"),
+        0,
+        "el segundo backend estático no debe contactarse"
+    );
+}

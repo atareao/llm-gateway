@@ -406,9 +406,10 @@ async fn expand_backends(state: &AppState, route_idx: usize, route: &Route) -> V
 }
 
 /// Marca `model` (de un backend dinámico) en la blacklist global si su respuesta
-/// lo exige: `429`, `5xx` o presencia de un `Retry-After` **positivo**. El
-/// cooldown efectivo es el mayor entre el configurado y el indicado por
-/// `Retry-After`, acotado a [`MAX_RETRY_AFTER`].
+/// lo exige: `429`, `5xx`, un `403` en un backend de tier free (indisponibilidad
+/// regional) o presencia de un `Retry-After` **positivo**. El cooldown efectivo
+/// es el mayor entre el configurado y el indicado por `Retry-After`, acotado a
+/// [`MAX_RETRY_AFTER`].
 ///
 /// Un `Retry-After` que se traduce a duración cero (p. ej. una fecha HTTP ya
 /// pasada) no es informativo: no fuerza por sí solo la blacklist de un status no
@@ -418,10 +419,11 @@ fn blacklist_if_needed(
     model: &str,
     response: &reqwest::Response,
     cooldown: Duration,
+    free_tier: bool,
 ) {
     let retry_after = parse_retry_after(response.headers().get(header::RETRY_AFTER))
         .filter(|delay| !delay.is_zero());
-    if !is_retryable(response.status()) && retry_after.is_none() {
+    if !is_retryable(response.status(), free_tier) && retry_after.is_none() {
         return;
     }
     let effective = effective_cooldown(retry_after, cooldown);
@@ -678,12 +680,19 @@ async fn route_with_failover(
         .await;
 
         // Blacklist dinámica: un `429`/`5xx`/`Retry-After` marca el modelo.
+        // En el tier free, un `403` (indisponibilidad regional) también lo marca.
         if let (Ok(response), Some(cooldown)) = (&send_result, candidate.dynamic_cooldown) {
-            blacklist_if_needed(state, &candidate.model, response, cooldown);
+            blacklist_if_needed(
+                state,
+                &candidate.model,
+                response,
+                cooldown,
+                candidate.free_tier,
+            );
         }
 
         match send_result {
-            Ok(response) if is_retryable(response.status()) => {
+            Ok(response) if is_retryable(response.status(), candidate.free_tier) => {
                 let status = response.status();
                 // Un `429` del tier free puede indicar agotamiento diario: se
                 // inspecciona (cuerpo incluido) antes de descartar la respuesta.
@@ -1017,8 +1026,14 @@ fn resolve_api_key_env(api_key_env: Option<&str>, backend_label: &str) -> Option
 
 /// Indica si un status del upstream permite reintentar con otro backend
 /// (`429` o `5xx`); un `4xx` distinto de `429` no se reintenta.
-fn is_retryable(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+///
+/// Para backends del tier free (`openrouter_free`), también se reintenta el
+/// `403` (Forbidden), ya que suele indicar indisponibilidad regional y no
+/// un error de autenticación.
+fn is_retryable(status: StatusCode, free_tier: bool) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+        || (free_tier && status == StatusCode::FORBIDDEN)
 }
 
 /// Indica si la petición **exige** una llamada a herramienta: requiere que
@@ -1787,14 +1802,14 @@ mod tests {
         AppState, Candidate, MAX_RETRY_AFTER, MAX_SSE_LINE_BYTES, Metrics, QUOTA_BODY_LIMIT,
         QuotaSignal, RequestEvent, RequestSink, StreamUsage, TokenUsage, backend_id, chat_url,
         cost_usd, effective_cooldown, emit_request_event, expand_backends, handle_chat_completions,
-        headers_show_daily_exhaustion, inject_include_usage, parse_body_ledger, parse_retry_after,
-        parse_usage, quota_reset_epoch_ms, quota_signal, read_quota_body,
+        headers_show_daily_exhaustion, inject_include_usage, is_retryable, parse_body_ledger,
+        parse_retry_after, parse_usage, quota_reset_epoch_ms, quota_signal, read_quota_body,
         request_requires_tool_call, response_has_tool_call, stream_response,
     };
     use crate::config::{Backend, BackendKind, GatewayConfig};
     use crate::discovery::{ModelEntry, Pricing};
     use axum::body::Bytes;
-    use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
     use serde_json::json;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -3427,5 +3442,37 @@ route:
         )
         .unwrap_or_else(|| panic!("falta cost_usd_total:\n{text}"));
         assert_eq!(fnum(cost), 0.0036, "coste en USD del stream:\n{cost}");
+    }
+
+    /// Scenario: `is_retryable` returns `true` for 403 only when `free_tier == true`.
+    #[test]
+    fn is_retryable_free_tier_403_returns_true() {
+        assert!(is_retryable(StatusCode::FORBIDDEN, true));
+    }
+
+    /// Scenario: `is_retryable` returns `false` for 403 when `free_tier == false`.
+    #[test]
+    fn is_retryable_paid_tier_403_returns_false() {
+        assert!(!is_retryable(StatusCode::FORBIDDEN, false));
+    }
+
+    /// Scenario: `is_retryable` returns `false` for 401/404 even when `free_tier == true`.
+    #[test]
+    fn is_retryable_free_tier_other_4xx_returns_false() {
+        assert!(!is_retryable(StatusCode::UNAUTHORIZED, true));
+        assert!(!is_retryable(StatusCode::NOT_FOUND, true));
+    }
+
+    /// Scenario: existing retryable statuses still work regardless of `free_tier`.
+    #[test]
+    fn is_retryable_existing_behavior_preserved() {
+        // 429 is always retryable
+        assert!(is_retryable(StatusCode::TOO_MANY_REQUESTS, false));
+        assert!(is_retryable(StatusCode::TOO_MANY_REQUESTS, true));
+        // 5xx is always retryable
+        assert!(is_retryable(StatusCode::INTERNAL_SERVER_ERROR, false));
+        assert!(is_retryable(StatusCode::INTERNAL_SERVER_ERROR, true));
+        assert!(is_retryable(StatusCode::BAD_GATEWAY, false));
+        assert!(is_retryable(StatusCode::SERVICE_UNAVAILABLE, true));
     }
 }
