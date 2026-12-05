@@ -2,7 +2,7 @@
 
 ## Estado
 
-**En curso** — abierto el 2026-12-05. Issue de entrada: `atareao/llm-gateway#58`.
+**Completado** el 2026-12-05. Issue: `atareao/llm-gateway#58` · PR: #59 · Quadlet `llama-embed`: `atareao/podman-quadlets#2`.
 
 ## Contexto
 
@@ -47,15 +47,15 @@ Hechos verificados para el quadlet:
 
 ## Tareas
 
-- [ ] 1. Issue #58 de entrada y change `openspec/changes/retire-ollama-phase2` aprobado.
-- [ ] 2. Quadlet `llama-embed` en `podman-quadlets` (rama `feature/*` desde `development`, PR).
-- [ ] 3. Arrancar y verificar embeddings: `/health` 200 y `/v1/embeddings` con vector de 1024 dimensiones; medir VRAM.
-- [ ] 4. Issue + OpenSpec + TDD en `atareao/graphrag`: backend OpenAI-compatible (`base_url`, `api_key`, `embed_model`, `summary_model`) manteniendo Ollama como opción.
-- [ ] 5. `graphrag ask` contra `:9093` (embeddings) y `:9292` (chat) con Ollama parado.
-- [ ] 6. Scripts `scrape-*.fish` a `/v1` con `qwen3:8b-nothink`.
-- [ ] 7. `dms/sathiAi` a `/v1/models` y `/v1/chat/completions`.
-- [ ] 8. Retirar Ollama (servicio + quadlet), conservar volumen, comprobar que ningún proceso escucha en `:11434`.
-- [ ] 9. Doc `docs/retirar-ollama-fase2.md`, actualizar `docs/llama-swap-local-stack.md` y archivar este plan.
+- [x] 1. Issue #58 de entrada y change `openspec/changes/retire-ollama-phase2` aprobado.
+- [x] 2. Quadlet `llama-embed` en `podman-quadlets` (rama `feature/*` desde `development`, PR).
+- [x] 3. Arrancar y verificar embeddings: `/health` 200 y `/v1/embeddings` con vector de 1024 dimensiones; medir VRAM.
+- [x] 4. Issue + OpenSpec + TDD en `atareao/graphrag`: backend OpenAI-compatible (`base_url`, `api_key`, `embed_model`, `summary_model`) manteniendo Ollama como opción.
+- [x] 5. `graphrag ask` contra `:9093` (embeddings) y `:9292` (chat) con Ollama parado.
+- [x] 6. Scripts `scrape-*.fish` a `/v1` con `qwen3:8b-nothink`.
+- [x] 7. `dms/sathiAi` a `/v1/models` y `/v1/chat/completions`.
+- [x] 8. Retirar Ollama (servicio + quadlet), conservar volumen, comprobar que ningún proceso escucha en `:11434`.
+- [x] 9. Doc `docs/retirar-ollama-fase2.md`, actualizar `docs/llama-swap-local-stack.md` y archivar este plan.
 
 ## Verificación
 
