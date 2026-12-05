@@ -118,7 +118,11 @@ Los quadlets están enlazados en `~/.config/containers/systemd/` con
   con la última actividad del modelo en `/api/metrics/activity`. El contexto de nemotron
   sube a 96k: los `400` observados eran prompts de 64.103 tokens contra `-c 64000`.
 
-## Riesgos y limitaciones
+- **Sathi.AI actualizado a 1.26.49** (2026-12-05): la versión anterior parcheada solo
+  entendía `ollama.js`, retirado upstream. Usa el provider genérico `openai` con instancia
+  `legacy_ollama` (`ollamaUrl=http://127.0.0.1:9292`) y `aiModel` con formato
+  `legacy_ollama|<modelo>`; sin clave de API. Tras cambiar de revisión hay que reiniciar
+  `dms.service` (la caché QML falla con `File name case mismatch`).
 
 - El primer token de cada modelo tras el TTL tarda según su tamaño (6–44 s).
 - `local-writer`, `local-deepseek` y `local-agent` comparten `qwen3:8b-nothink`:
