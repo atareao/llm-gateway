@@ -1,4 +1,97 @@
 # Changelog
+## [0.6.0] - 2026-12-05
+
+### Bug Fixes
+
+- *(discovery)* Timeout total en el fetch del catálogo
+- *(discovery)* Evita refrescos del catálogo concurrentes
+- *(telemetry)* Instala el MeterProvider global antes de publicarlo
+- *(discovery)* Actualiza el gauge de blacklist al purgar expirados
+- *(proxy)* Interpreta Retry-After como fecha HTTP
+- *(proxy)* No blacklistear por Retry-After pasado y acotar el cooldown
+- *(discovery)* Evita tareas de refresco redundantes en el catálogo
+- *(observability)* Endurece StreamUsage y cierra hallazgos de auditoría (#39)
+- *(observability)* Retiene snapshot ante precio no parseable en gateway_catalog (#39)
+- *(observability)* Emite gateway_requests solo al fin real del stream (#39)
+- *(discovery)* Gate cuota free usa SystemTime para sobrevivir suspend/resume (Issue #47) (#48)
+- *(proxy)* Reintentar 403 en tier free y blacklistear el modelo (#54)
+
+### Documentation
+
+- *(sdd)* Propuesta OpenSpec y PLAN-008 para rutas dinámicas OpenRouter free (#31)
+- *(openrouter-free)* Rutas dinámicas free por perfil (#31)
+- *(sdd)* Archiva change add-openrouter-free-routing y PLAN-008 (#31)
+- *(plans)* Archiva PLAN-007 tras integrar ruta localai (#29)
+- *(openspec)* Ledger de precios, selecciones y resultados en OpenObserve (#39)
+- *(openspec)* Propone gate de cuota free de OpenRouter (#37)
+- *(openspec)* Respaldo de pago dinámico en el gate de cuota free (#37)
+- *(observability)* Corrige comentario del centinela SSE (DATA vacío en h2) (#39)
+- *(observability)* Limitaciones de emisión del ledger en streaming (#39)
+- *(observability)* Guía del ledger con eventos, retención y consultas (#39)
+- *(openspec)* Anota 6.4 parcial y caveat del join request-selección (#39)
+- *(plans)* PLAN-011 implementado y auditado, PR #40 a review (#39)
+- *(otlp-stream-name)* Document OTLP stream-name header feature
+- *(plans)* Archivar el plan del dashboard como PLAN-016 (#45)
+- *(openspec)* Cerrar tareas 5.1–5.3 de selección pegajosa (#46)
+- *(plans)* Archivar PLAN-015 selección pegajosa del tier free
+- *(openspec)* Aplicar delta sticky-free-selection a la spec principal
+- *(openspec)* Archivar change sticky-free-selection (2026-12-04)
+- *(openspec)* Archivar change sticky-free-selection y aplicar delta a spec principal
+- *(openspec)* Archivar change quota-gate-clock-hygiene
+
+### Features
+
+- *(routing)* Añadir ruta dedicada localai (upstream LocalAI :9090)
+- *(routing)* Activar warmup en la ruta localai y retirarlo de local-dime
+- *(config)* Backend kind openrouter_free, profile y discovery
+- *(discovery)* Catálogo free de OpenRouter con caché TTL y refresco
+- *(classify)* Clasificación de modelos free por perfil
+- *(routing)* Expansión dinámica, blacklist global y list_models
+- *(metrics)* Métricas llm_gateway_discovery_* (#31)
+- *(quota)* Gate global de cuota free y respaldo de pago dinámico (#37)
+- *(observability)* Extrae usage de respuestas y chunks finales (#39)
+- *(observability)* Emite gateway_catalog con dedup y blend (#39)
+- *(observability)* Emite gateway_selection en cambios de modelo (#39)
+- *(observability)* Emite gateway_requests con coste y usage (#39)
+- *(observability)* Métricas de tokens, coste y selección (#39)
+- *(observability)* Bloque observability y opt-out de eventos (#39)
+- *(telemetry)* Cabecera stream-name en exportadores OTLP
+- Add PLAN.md and update proxy.rs for OpenObserve dashboard fix
+- *(discovery)* Selección pegajosa del tier free con rotación opt-in (#44)
+
+### Miscellaneous Tasks
+
+- *(repo)* Ignora HANDOFF.md y limpia artefactos accidentales
+- *(observability)* Integra el gate de cuota free (#37) como base del ledger (#39)
+- *(observability)* Marca tareas del grupo 6 y cierra E2E local (#39)
+- *(openspec)* Archive add-observability-ledger y add-openrouter-free-quota-guard (#39, #37)
+- *(plans)* Archiva PLAN-010 y PLAN-011 (#39, #37)
+- Archive completed plans PLAN-012 to PLAN-014
+
+### Refactor
+
+- *(routing)* Cierra follow-ups de rutas dinámicas OpenRouter free
+- *(discovery)* Higiene temporal del gate de cuota free (#50)
+- *(proxy)* Helper determinista de cuota y retirada de API sin uso (#52)
+
+### Testing
+
+- *(e2e)* Verificación local end-to-end de rutas dinámicas (#31)
+- *(e2e)* Cierra verificación end-to-end de rutas dinámicas (#31)
+- *(quota)* Marca tareas 1-4 del gate de cuota free (#37)
+- *(quota)* Cierra la verificación E2E del gate de cuota free (#37)
+- *(observability)* Parseo de usage y include_usage para el ledger (#39)
+- *(observability)* Marca tareas 1.1-1.3 del ledger de observabilidad (#39)
+- *(observability)* Transiciones de precios para gateway_catalog (#39)
+- *(observability)* Marca tareas 2.1-2.3 del ledger (#39)
+- *(observability)* Transiciones de selección para gateway_selection (#39)
+- *(observability)* Marca tareas 3.1-3.2 del ledger (#39)
+- *(observability)* Contrato y fallo de exportador para gateway_requests (#39)
+- *(observability)* Marca tareas 4.1-4.3 del ledger (#39)
+- *(observability)* Cubre streaming sin usage y streaming con failover (#39)
+- *(observability)* Contrato de métricas del ledger (#39)
+- *(observability)* Marca tareas 5.1-5.2 del ledger (#39)
+- *(observability)* Opt-out de eventos del ledger (#39)
 ## [0.5.0] - 2026-11-17
 
 ### Documentation
