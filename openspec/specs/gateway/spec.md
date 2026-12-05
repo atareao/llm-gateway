@@ -7,11 +7,11 @@ Proxy local compatible con la API de OpenAI que enruta cada petición a una cade
 
 ### Requirement: Configuración de rutas por YAML
 
-El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o la ruta indicada por la variable de entorno `GATEWAY_CONFIG`) que define una lista de rutas; cada ruta tiene un `name` (nombre lógico que pide el cliente) y una lista **ordenada** `backend` (primario primero, respaldos después). El parseo se hace con `serde-saphyr`.
+El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o la ruta indicada por `GATEWAY_CONFIG`) que define una lista de rutas; cada ruta tiene un `name` y una lista ordenada `backend`. Cada `Backend` SHALL tener un `kind` opcional (`static` por defecto u `openrouter_free`). Un `Backend` con `kind: static` SHALL requerir `base_url` y `model`. Un `Backend` con `kind: openrouter_free` SHALL requerir `base_url` y `api_key_env`, SHALL aceptar un `profile` opcional (`architect` | `code` | `writer`, default `code`) y un bloque `discovery` opcional. El bloque `Discovery` SHALL aplicar defaults por campo: `refresh_interval_ms` (default `300000`) y `blacklist_cooldown_ms` (default `60000`); `min_context` y `overrides` SHALL ser opcionales. Un bloque `discovery` con solo `min_context` SHALL ser válido. Los valores explícitos de `refresh_interval_ms` o `blacklist_cooldown_ms` iguales a `0` SHALL ser error de configuración que indique la ruta y el backend.
 
-- `pub struct GatewayConfig { pub route: Vec<Route> }`
-- `pub struct Route { pub name: String, pub backend: Vec<Backend> }`
-- `pub struct Backend { pub base_url: String, pub model: String, pub api_key_env: Option<String>, pub timeout_ms: Option<u64> }`
+- `pub struct Discovery { pub refresh_interval_ms: u64, pub blacklist_cooldown_ms: u64, pub min_context: Option<u32>, pub overrides: Option<ClassifyOverrides> }`
+- `refresh_interval_ms` SHALL deserializarse con `#[serde(default = "default_refresh_interval_ms")]`.
+- `blacklist_cooldown_ms` SHALL deserializarse con `#[serde(default = "default_blacklist_cooldown_ms")]`.
 
 **Scenarios:**
 
@@ -34,6 +34,46 @@ El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o
 - **GIVEN** un `gateway.yaml` con sintaxis YAML incorrecta
 - **WHEN** se carga
 - **THEN** el proceso aborta con un error que incluye la línea y la columna del problema
+
+#### Scenario: Backend estático sin `kind`
+- **GIVEN** un `gateway.yaml` con un backend sin `kind` y con `base_url` y `model`
+- **WHEN** se carga la config
+- **THEN** el backend se interpreta como `kind: static` y la ruta queda disponible
+
+#### Scenario: Backend dinámico válido
+- **GIVEN** un backend con `kind: openrouter_free`, `base_url`, `api_key_env` y `profile: code`
+- **WHEN** se carga la config
+- **THEN** el backend se acepta como dinámico con perfil `code`
+
+#### Scenario: Backend estático sin `model`
+- **GIVEN** un backend con `kind: static` sin `model`
+- **WHEN** se valida
+- **THEN** error de configuración indicando el nombre de la ruta y el backend
+
+#### Scenario: Backend dinámico sin `api_key_env`
+- **GIVEN** un backend con `kind: openrouter_free` sin `api_key_env`
+- **WHEN** se valida
+- **THEN** error de configuración indicando el backend afectado
+
+#### Scenario: Perfil inválido
+- **GIVEN** un backend con `kind: openrouter_free` y `profile: cualquiera`
+- **WHEN** se valida
+- **THEN** error de configuración listando los perfiles admitidos
+
+#### Scenario: `discovery` con solo `min_context`
+- **GIVEN** un backend `openrouter_free` con `discovery: { min_context: 32768 }`
+- **WHEN** se carga la config
+- **THEN** el bloque se acepta con `refresh_interval_ms` y `blacklist_cooldown_ms` en sus valores por defecto
+
+#### Scenario: `discovery` vacío
+- **GIVEN** un backend `openrouter_free` con `discovery: {}`
+- **WHEN** se carga la config
+- **THEN** el bloque se acepta con todos los campos en sus valores por defecto
+
+#### Scenario: TTL cero explícito
+- **GIVEN** un bloque `discovery` con `refresh_interval_ms: 0`
+- **WHEN** se valida
+- **THEN** error de configuración que indica ruta, backend y campo
 
 ### Requirement: Endpoint compatible con OpenAI
 
@@ -92,7 +132,7 @@ El gateway SHALL reenviar los chunks SSE del backend en streaming, sin bufferiza
 
 ### Requirement: Failover antes del primer token
 
-Ante fallo de conexión, timeout, `429` o `5xx` **antes de emitir el primer byte**, el gateway SHALL reintentar con el siguiente backend de la cadena.
+Ante fallo de conexión, timeout, `429`, `5xx` o un `403` de un backend del tier free (`openrouter_free`) **antes de emitir el primer byte**, el gateway SHALL reintentar con el siguiente backend de la cadena. Un `403` de un backend de pago (`openrouter_paid`) o de un backend `static` NO SHALL considerarse reintentable y SHALL devolverse al cliente tal cual. El resto de `4xx` distintos de `429` (p. ej. `401`, `404`) tampoco SHALL reintentarse.
 
 **Scenarios:**
 
@@ -101,7 +141,6 @@ Ante fallo de conexión, timeout, `429` o `5xx` **antes de emitir el primer byte
 - **WHEN** llega la petición
 - **THEN** intenta el primario, falla, y responde desde el fallback
 - **AND** la respuesta incluye la cabecera `x-gateway-backend` con el fallback usado
-  (formato `<base_url>#<model>`, p. ej. `http://localhost:11434/v1#qwen2.5:7b-instruct`)
 
 #### Scenario: Primario OK
 - **GIVEN** que el primario responde `200`
@@ -116,6 +155,18 @@ Ante fallo de conexión, timeout, `429` o `5xx` **antes de emitir el primer byte
 - **GIVEN** que el primario empieza a emitir y se corta
 - **THEN** NO se reintenta (limitación documentada)
 - **AND** se cierra el stream con error
+
+#### Scenario: 403 de un modelo free hace failover
+- **GIVEN** una ruta cuyo primer backend es `openrouter_free` y devuelve `403` ("not available in your region")
+- **WHEN** llega la petición
+- **THEN** el gateway reintenta con el siguiente backend (de pago o estático)
+- **AND** la respuesta proviene del siguiente backend, no del 403
+
+#### Scenario: 403 de un backend estático no hace failover
+- **GIVEN** una ruta con dos backends `static` y el primero responde `403`
+- **WHEN** llega la petición
+- **THEN** el gateway devuelve el `403` al cliente sin reintentar
+- **AND** el segundo backend no se contacta
 
 ### Requirement: Endpoints auxiliares
 
@@ -618,3 +669,651 @@ Ante SIGINT o SIGTERM, el gateway SHALL forzar el flush y el shutdown de los pro
 - **GIVEN** telemetría OTLP activa con datos pendientes
 - **WHEN** el gateway recibe SIGTERM
 - **THEN** realiza el flush de los providers antes de finalizar el proceso
+
+### Requirement: Descubrimiento del catálogo free de OpenRouter
+
+El gateway SHALL obtener el catálogo de modelos desde `GET {base_url}/models` sin autenticación, SHALL filtrar a modelos gratuitos (identificador con sufijo `:free` o con `pricing.prompt` y `pricing.completion` iguales a `0`) que además expongan tool-calling (`supported_parameters` contiene `tools` y `tool_choice`), y SHALL almacenarlo en una caché con TTL por `base_url`. El TTL de cada `base_url` SHALL ser el `refresh_interval_ms` común de todos los backends dinámicos que la comparten; si dos backends dinámicos declaran TTLs distintos para la misma `base_url`, la validación de configuración SHALL fallar con un error que nombre la `base_url` y las rutas implicadas. Si un backend dinámico no declara `discovery`, SHALL usar el TTL por defecto. Un catálogo vacío `{"data": []}` SHALL ser válido y producir cero modelos elegibles, sin error. El refresco SHALL ejecutarse en segundo plano con `stale-while-error`.
+
+**Scenarios:**
+
+#### Scenario: Descubrimiento inicial
+- **GIVEN** un backend `openrouter_free` sin caché previa
+- **WHEN** llega la primera petición
+- **THEN** el gateway consulta `/models`, puebla la caché y resuelve la ruta con los modelos elegibles
+
+#### Scenario: Exclusión de modelos de pago
+- **GIVEN** un catálogo que contiene modelos con pricing no nulo
+- **WHEN** se filtra
+- **THEN** esos modelos no aparecen como elegibles
+
+#### Scenario: Exclusión de modelos sin tool-calling
+- **GIVEN** un modelo gratuito cuyo `supported_parameters` no contiene `tools` ni `tool_choice`
+- **WHEN** se filtra
+- **THEN** ese modelo no aparece como elegible
+
+#### Scenario: Fallo de red con caché válida
+- **GIVEN** una caché poblada y un fallo al refrescar
+- **WHEN** se intenta el refresco
+- **THEN** se conserva la última caché válida y las peticiones siguen resolviéndose
+
+#### Scenario: TTL vencido en segundo plano
+- **GIVEN** una caché cuyo TTL ha vencido
+- **WHEN** llega una petición
+- **THEN** el gateway responde con la caché existente y dispara el refresco en segundo plano sin bloquear la petición
+
+#### Scenario: Catálogo vacío
+- **GIVEN** `GET /models` devuelve `{"data": []}`
+- **WHEN** se consulta el catálogo
+- **THEN** la caché queda vacía, no se produce error y la ruta dinámica no aporta candidatos
+
+#### Scenario: TTL vencido combinado con fallo de red
+- **GIVEN** una caché con TTL vencido y una petición de refresco que falla
+- **WHEN** se solicita la expansión de la ruta dinámica
+- **THEN** se usan los modelos de la caché previa si existe, o cero candidatos si nunca hubo catálogo, sin pánico ni error propagado
+
+#### Scenario: TTL incoherente por `base_url`
+- **GIVEN** dos backends dinámicos con la misma `base_url` y `refresh_interval_ms` distintos
+- **WHEN** se valida la config
+- **THEN** error de configuración que indica la `base_url` y las rutas afectadas
+
+#### Scenario: TTL coherente por `base_url`
+- **GIVEN** dos backends dinámicos con la misma `base_url` y el mismo `refresh_interval_ms`
+- **WHEN** se valida la config
+- **THEN** la config se acepta y ambos comparten un único catálogo con ese TTL
+
+### Requirement: Clasificación de modelos por perfil
+
+El gateway SHALL clasificar cada modelo free elegible en los perfiles `architect`, `code` y `writer` mediante una heurística sobre `id`, `name`, `description` y `context_length`, SHALL ordenar cada perfil por tier, después por `context_length` descendente y, a igualdad, por `id` ascendente, y SHALL permitir reclasificaciones manuales por configuración (`exclude`/`include`). Un `include` que nombra un modelo no elegible (ausente del catálogo, filtrado por `min_context` o por `exclude`) SHALL ignorarse en la lista resultante y SHALL emitir un `tracing::warn!` que incluya el identificador del modelo, el perfil y la `base_url`. La clasificación no SHALL cambiar su salida por efecto del aviso.
+
+**Scenarios:**
+
+#### Scenario: `architect` prioriza razonamiento
+- **GIVEN** un catálogo con un modelo de la familia de razonamiento (p. ej. `deepseek-r1`, `qwq`, `o3`, `reasoner`) y varios generales
+- **WHEN** se clasifica el perfil `architect`
+- **THEN** el modelo de razonamiento queda en el primer lugar
+
+#### Scenario: `architect` cae a general grande
+- **GIVEN** un catálogo sin modelos de razonamiento elegibles pero con un general grande (p. ej. `llama-3.3-70b`, `qwen-*72b`, `deepseek-v3`)
+- **WHEN** se clasifica el perfil `architect`
+- **THEN** el general grande queda como primer candidato
+
+#### Scenario: `code` prioriza familias coder
+- **GIVEN** un catálogo con un modelo de familia coder (p. ej. `coder`, `codestral`, `devstral`) y varios generales
+- **WHEN** se clasifica el perfil `code`
+- **THEN** el modelo coder queda en el primer lugar
+
+#### Scenario: `writer` prioriza instruct general
+- **GIVEN** un catálogo con modelos coder y generales
+- **WHEN** se clasifica el perfil `writer`
+- **THEN** los modelos generales instruct preceden a los exclusivamente coder
+
+#### Scenario: Orden determinista
+- **GIVEN** dos modelos elegibles con distinto `context_length`
+- **WHEN** se clasifica un perfil
+- **THEN** el de mayor `context_length` precede al de menor
+
+#### Scenario: `min_context` descarta modelos pequeños
+- **GIVEN** `discovery.min_context` configurado y un modelo elegible con `context_length` inferior
+- **WHEN** se clasifica
+- **THEN** ese modelo no aparece en ningún perfil
+
+#### Scenario: Override manual
+- **GIVEN** un override de configuración que excluye un modelo del perfil `code`
+- **WHEN** se clasifica el perfil `code`
+- **THEN** ese modelo no aparece en la lista resultante
+
+#### Scenario: `include` antepone un modelo elegible
+- **GIVEN** un `include` con un modelo presente y elegible
+- **WHEN** se clasifica
+- **THEN** ese modelo aparece el primero y no se duplica
+
+#### Scenario: `include` no elegible avisa y se descarta
+- **GIVEN** un `include` con un modelo ausente del catálogo o filtrado por `min_context`
+- **WHEN** se clasifica
+- **THEN** el modelo no aparece en la lista y se emite un warning con su identificador, el perfil y la `base_url`
+
+### Requirement: Expansión y rotación de backends dinámicos
+
+En cada petición, el gateway SHALL expandir cada `Backend` de tipo `openrouter_free` a la lista de modelos concretos clasificados para su perfil, en la misma posición que ocupa dentro de la ruta, y SHALL excluir los modelos en blacklist. Por defecto (`discovery.rotation` ausente o `false`), el gateway SHALL aplicar selección pegajosa: SHALL mantener como primer candidato el modelo elegido en la expansión anterior de ese `(route, backend)` mientras siga siendo elegible (presente en el catálogo y no en blacklist); si no hay estado previo o el modelo pegajoso deja de ser elegible, SHALL elegir el primer modelo de la clasificación y SHALL mantenerlo. El resto de modelos elegibles SHALL seguir en el orden de la clasificación como cadena de failover. Con `discovery.rotation: true`, el gateway SHALL aplicar rotación round-robin entre peticiones sucesivas, de modo que el orden de expansión avance en cada petición. El candidato resultante SHALL ser una estructura ligera que contenga únicamente el índice de slot, `model`, `base_url`, `timeout_ms`, `api_key_env` y el cooldown de blacklist aplicable; la expansión no SHALL clonar el `Backend` completo (ni `discovery`, ni `overrides`, ni `warmup`). La resolución del modelo, la cabecera de autenticación, el timeout y el marcado en blacklist SHALL producir exactamente los mismos valores que antes del cambio.
+
+**Scenarios:**
+
+#### Scenario: Selección pegajosa por defecto
+- **GIVEN** una ruta con un backend `openrouter_free`, varios modelos elegibles y `discovery.rotation` ausente o `false`
+- **WHEN** llegan peticiones sucesivas sin que el modelo elegido deje de ser elegible
+- **THEN** todas las expansiones devuelven el mismo primer candidato (el primero de la clasificación)
+- **AND** el resto de elegibles sigue en el orden de la clasificación como failover
+
+#### Scenario: Rotación round-robin
+- **GIVEN** una ruta con un backend `openrouter_free`, varios modelos elegibles y `discovery.rotation: true` (rotación opt-in)
+- **WHEN** llegan peticiones sucesivas
+- **THEN** el primer modelo de la lista rota de forma round-robin entre peticiones
+
+#### Scenario: Cambio de pegajoso por blacklist
+- **GIVEN** un modelo pegajoso `A` que pasa a estar blacklisted
+- **WHEN** se expande el backend dinámico
+- **THEN** el primer candidato pasa a ser el primer elegible `B`
+- **AND** las expansiones sucesivas mantienen `B` mientras siga elegible
+
+#### Scenario: Cambio de pegajoso por baja del catálogo
+- **GIVEN** un modelo pegajoso `A` que desaparece del catálogo tras un refresco
+- **WHEN** se expande el backend dinámico
+- **THEN** el primer candidato pasa a ser el primer elegible `B`
+- **AND** las expansiones sucesivas mantienen `B` mientras siga elegible
+
+#### Scenario: Expansión en posición
+- **GIVEN** una ruta con un backend dinámico entre dos backends estáticos
+- **WHEN** se resuelve la ruta
+- **THEN** los modelos expandidos aparecen entre el primero y el último backend estático
+
+#### Scenario: Exclusión de blacklist
+- **GIVEN** un modelo marcado en blacklist
+- **WHEN** se expande el backend dinámico
+- **THEN** ese modelo no aparece entre los candidatos
+
+#### Scenario: Perfil sin modelos elegibles
+- **GIVEN** un perfil sin ningún modelo elegible tras el filtrado
+- **WHEN** se resuelve la ruta
+- **THEN** el backend dinámico no aporta candidatos y la ruta continúa con el siguiente backend
+
+#### Scenario: Candidato ligero sin clon del backend
+- **GIVEN** una ruta con un backend dinámico con `discovery.overrides` y `warmup` declarados
+- **WHEN** se expande la ruta
+- **THEN** cada candidato expone solo `model`, `base_url`, `timeout_ms` y `api_key_env` (más slot y cooldown) y la petición se envía con el `model` expandido y la `api_key_env` del backend original
+
+#### Scenario: Blacklist compartida entre rutas
+- **GIVEN** dos rutas con la misma `base_url` y perfiles distintos
+- **WHEN** un modelo se marca en blacklist desde la primera ruta
+- **THEN** la segunda ruta tampoco lo propone mientras dure el cooldown
+
+#### Scenario: `/v1/models` deduplica sin duplicados
+- **GIVEN** dos backends dinámicos con perfiles distintos que producen modelos solapados
+- **WHEN** se consulta `GET /v1/models`
+- **THEN** cada identificador aparece una sola vez
+
+### Requirement: Blacklist dinámica de modelos
+
+El gateway SHALL marcar un modelo como no elegible durante `blacklist_cooldown_ms` cuando una petición dirigida a ese modelo devuelva `429`, un código `5xx`, un `403` en un backend del tier free (`openrouter_free`) o un encabezado `Retry-After`, y SHALL compartir esa blacklist entre todas las rutas.
+
+**Scenarios:**
+
+#### Scenario: 429 marca el modelo
+- **GIVEN** una petición a un modelo que responde `429`
+- **WHEN** se procesa la respuesta
+- **THEN** el modelo entra en blacklist durante `blacklist_cooldown_ms`
+
+#### Scenario: 5xx marca el modelo
+- **GIVEN** una petición a un modelo que responde `503`
+- **WHEN** se procesa la respuesta
+- **THEN** el modelo entra en blacklist
+
+#### Scenario: 403 de un modelo free marca el modelo
+- **GIVEN** una petición a un modelo `openrouter_free` que responde `403`
+- **WHEN** se procesa la respuesta
+- **THEN** el modelo entra en blacklist durante `blacklist_cooldown_ms`
+- **AND** una petición posterior no vuelve a intentarlo
+
+#### Scenario: Retry-After respetado
+- **GIVEN** una respuesta con encabezado `Retry-After`
+- **WHEN** se calcula el cooldown
+- **THEN** el modelo queda en blacklist al menos durante el tiempo indicado
+
+#### Scenario: Expiración del cooldown
+- **GIVEN** un modelo en blacklist cuyo cooldown ha vencido
+- **WHEN** se expande un backend dinámico
+- **THEN** ese modelo vuelve a ser elegible
+
+#### Scenario: Blacklist compartida
+- **GIVEN** un modelo marcado en blacklist por una ruta
+- **WHEN** otra ruta intenta usar el mismo modelo
+- **THEN** el modelo sigue excluido
+
+### Requirement: Fallback y agotamiento de ruta
+
+El gateway SHALL continuar al siguiente backend de la ruta cuando un backend dinámico no aporte candidatos o todos sus modelos fallen, SHALL usar los backends de pago declarados como respaldo y, si se agota la ruta completa, SHALL responder con un error `AllBackendsFailed`.
+
+**Scenarios:**
+
+#### Scenario: Free agotados, fallback de pago
+- **GIVEN** una ruta con un backend dinámico y un backend de pago posterior, y todos los modelos free en blacklist o fallando
+- **WHEN** se procesa la petición
+- **THEN** la petición se sirve con el backend de pago
+
+#### Scenario: Ruta sin backends utilizables
+- **GIVEN** una ruta cuyos backends dinámicos no aportan candidatos y sin backends estáticos disponibles
+- **WHEN** se procesa la petición
+- **THEN** el gateway responde `AllBackendsFailed`
+
+#### Scenario: Failover antes del primer token
+- **GIVEN** un modelo free que falla antes de emitir el primer token
+- **WHEN** se procesa la petición
+- **THEN** el gateway prueba el siguiente candidato de la ruta sin haber enviado nada al cliente
+
+### Requirement: Métricas de descubrimiento
+
+El gateway SHALL exponer métricas con el prefijo `llm_gateway_discovery_` que incluyan, al menos, el número de modelos del catálogo, el número de modelos free elegibles, el número de elegibles por perfil, el resultado de los refrescos y el tamaño de la blacklist, integradas en la exportación OTLP/Prometheus existente. El gauge `llm_gateway_discovery_blacklist` SHALL reflejar el número de modelos en blacklist tras purgar los cooldowns vencidos en cada acceso, y su escritura SHALL omitirse cuando el tamaño no ha cambiado desde la última escritura, sin alterar el valor observable.
+
+**Scenarios:**
+
+#### Scenario: Métricas tras descubrimiento
+- **GIVEN** un descubrimiento completado
+- **WHEN** se consultan las métricas
+- **THEN** aparecen el total de modelos y los elegibles por perfil
+
+#### Scenario: Fallo de refresco
+- **GIVEN** un refresco fallido
+- **WHEN** se consultan las métricas
+- **THEN** el contador de fallos de refresco aumenta
+
+#### Scenario: Tamaño de blacklist
+- **GIVEN** uno o más modelos en blacklist
+- **WHEN** se consultan las métricas
+- **THEN** el tamaño de la blacklist refleja el número de modelos excluidos
+
+#### Scenario: Gauge refleja una marca
+- **GIVEN** una blacklist vacía
+- **WHEN** se marca un modelo
+- **THEN** el gauge vale 1
+
+#### Scenario: Gauge vuelve a cero al expirar
+- **GIVEN** un modelo marcado con cooldown corto
+- **WHEN** vence el cooldown y se consulta la blacklist
+- **THEN** el gauge vale 0
+
+#### Scenario: Escritura solo ante cambios
+- **GIVEN** una blacklist con un modelo marcado
+- **WHEN** se realizan accesos sucesivos sin cambios de tamaño
+- **THEN** el gauge conserva el mismo valor y no se reescribe en cada acceso
+
+### Requirement: Gate de cuota diaria free de OpenRouter
+
+El gateway SHALL dejar de proponer modelos de un backend dinámico `openrouter_free` mientras la cuota diaria de modelos free de la cuenta esté agotada. El gateway SHALL abrir un gate global *free tier agotado hasta T* cuando (a) una respuesta `429` de OpenRouter indique agotamiento de la cuota **diaria** (mediante `error.metadata.limit_source` igual a `openrouter_free_tier_daily`, o mediante `X-RateLimit-Remaining` igual a `0` junto con un `X-RateLimit-Reset` a más de cinco minutos vista), o (b) el sondeo de cuota observe `free_model_daily_requests.remaining` igual a `0`. El gate SHALL ser global (compartido entre rutas y `base_url`) y SHALL NOT afectar a los backends `static`.
+
+El deadline T SHALL ser el `X-RateLimit-Reset` indicado (epoch en milisegundos) o, en su defecto, el siguiente `00:00 UTC`, acotado a un máximo de 24 h. Mientras el gate esté abierto, un backend `openrouter_free` SHALL expandirse a **cero** candidatos y la ruta SHALL continuar con el siguiente backend (típicamente el de pago). Al vencer T, los modelos free SHALL volver a ser elegibles sin intervención.
+
+Un `429` que **no** indique cuota diaria agotada (p. ej. `openrouter_free_tier_per_minute` o `upstream_provider_shared_pool`) SHALL NOT abrir el gate y SHALL seguir el tratamiento de blacklist por modelo existente.
+
+**Scenarios:**
+
+#### Scenario: 429 de cuota diaria abre el gate
+- **GIVEN** un backend `openrouter_free` cuya petición devuelve `429` con `limit_source: openrouter_free_tier_daily` y `X-RateLimit-Reset` a 6 h
+- **WHEN** se procesa la respuesta
+- **THEN** el gate queda abierto hasta ese reset
+- **AND** las peticiones siguientes a cualquier ruta dinámica no proponen modelos free y usan el backend de pago
+
+#### Scenario: Sondeo proactivo abre el gate sin 429
+- **GIVEN** el sondeo de cuota habilitado y `GET /api/v1/key` con `free_model_daily_requests.remaining = 0`
+- **WHEN** se ejecuta el sondeo
+- **THEN** el gate se abre hasta el siguiente `00:00 UTC`
+- **AND** no se emite ningún intento free posterior
+
+#### Scenario: Gate abierto no propone candidatos free
+- **GIVEN** el gate abierto
+- **WHEN** se expande un backend dinámico en cualquier ruta
+- **THEN** aporta cero candidatos
+- **AND** la ruta continúa con el backend de pago declarado
+
+#### Scenario: 429 de minuto no abre el gate
+- **GIVEN** un `429` con `limit_source: openrouter_free_tier_per_minute`
+- **WHEN** se procesa
+- **THEN** el gate permanece cerrado
+- **AND** el modelo se blacklistea según la regla por modelo existente
+
+#### Scenario: 429 de proveedor no abre el gate
+- **GIVEN** un `429` con `error.metadata.provider_code` presente (límite del proveedor)
+- **WHEN** se procesa
+- **THEN** el gate permanece cerrado y el modelo sigue el tratamiento de blacklist por modelo
+
+#### Scenario: Expiración del gate reactiva el free
+- **GIVEN** el gate abierto hasta T
+- **WHEN** transcurre T
+- **THEN** los modelos free vuelven a proponerse con normalidad
+
+#### Scenario: Gate sin cabeceras cae a 00:00 UTC
+- **GIVEN** un `429` de cuota diaria sin `X-RateLimit-Reset` pero con `limit_source: openrouter_free_tier_daily`
+- **WHEN** se abre el gate
+- **THEN** T es el siguiente `00:00 UTC`
+
+#### Scenario: Config desactiva el gate
+- **GIVEN** `discovery.respect_daily_quota: false`
+- **WHEN** llega un `429` de cuota diaria
+- **THEN** el gate no se abre y se aplica solo la blacklist por modelo
+
+### Requirement: Sondeo de la cuota free de OpenRouter
+
+Cuando el sondeo esté habilitado, el gateway SHALL consultar `GET {base_url}/key` con la API key del backend dinámico, cada `quota_poll_interval_ms` (default 60000), y SHALL leer `free_model_daily_requests.remaining`. Una llamada por `base_url` SHALL compartirse entre todos los backends dinámicos que la usan. Un fallo del sondeo SHALL NOT alterar el estado del gate (stale-while-error: se conserva el último estado conocido) y SHALL registrarse como fallo de métrica. El sondeo SHALL NOT consumir cuota de modelos free.
+
+**Scenarios:**
+
+#### Scenario: Sondeo periódico
+- **GIVEN** `quota_poll_interval_ms = 50` y `remaining > 0`
+- **WHEN** transcurren ~200 ms
+- **THEN** el gateway ha consultado `/key` al menos dos veces y el gate sigue cerrado
+
+#### Scenario: Fallo de sondeo conserva el estado
+- **GIVEN** el gate cerrado y un sondeo que falla por red
+- **WHEN** se procesa el fallo
+- **THEN** el gate permanece cerrado y no se emite error al cliente
+
+#### Scenario: Una llamada por base_url
+- **GIVEN** tres backends dinámicos con la misma `base_url` y el sondeo habilitado
+- **WHEN** se ejecuta un ciclo de sondeo
+- **THEN** solo se realiza una consulta a `/key` para esa `base_url`
+
+### Requirement: Métricas de la cuota free
+
+El gateway SHALL exponer un gauge `llm_gateway_free_quota_remaining{base_url}` con el último `remaining` observado, y un counter `llm_gateway_free_quota_skips_total{route}` que cuente las veces que una ruta ha saltado el tier free por el gate abierto. Cuando el sondeo esté deshabilitado y no se haya observado cuota, el gateway SHALL NOT emitir el gauge.
+
+**Scenarios:**
+
+#### Scenario: Gauge refleja la cuota observada
+- **GIVEN** un sondeo que devuelve `remaining = 250`
+- **WHEN** se consulta `GET /metrics`
+- **THEN** `llm_gateway_free_quota_remaining{base_url="https://openrouter.ai/api/v1"}` vale `250`
+
+#### Scenario: Contador de saltos
+- **GIVEN** el gate abierto
+- **WHEN** una petición de la ruta `code` salta el tier free
+- **THEN** `llm_gateway_free_quota_skips_total{route="code"}` incrementa en 1
+
+#### Scenario: Sin sondeo no hay gauge
+- **GIVEN** `respect_daily_quota: false` y sin observación de cuota
+- **WHEN** se consulta `GET /metrics`
+- **THEN** no aparece ninguna serie `llm_gateway_free_quota_remaining`
+
+### Requirement: Backend de pago dinámico `openrouter_paid`
+
+El gateway SHALL soportar un backend dinámico de pago declarado con `kind: openrouter_paid`, que reutiliza el catálogo descubierto por `GET {base_url}/models` (con su TTL y su caché compartida por `base_url`) para proponer modelos de pago.
+
+Para ser elegible, un modelo SHALL: coincidir con al menos un patrón de `discovery.allow`; soportar tool-calling (declarar `tools` y `tool_choice` en `supported_parameters`); tener precio estrictamente positivo (`pricing.prompt > 0` o `pricing.completion > 0`), lo que SHALL excluir el tier free; tener `context_length >= min_context`; y no ser un modelo `:batch`.
+
+El gateway SHALL ordenar los elegibles por precio ascendente usando `blend = 0.75 · pricing.prompt + 0.25 · pricing.completion`, con desempate por `context_length` descendente y `id` ascendente. El primer candidato SHALL ser el modelo elegido y el resto SHALL ser el orden de failover. El backend `openrouter_paid` SHALL NOT aplicar rotación round-robin en ningún caso.
+
+**Scenarios:**
+
+#### Scenario: Orden por precio ascendente
+- **GIVEN** dos modelos elegibles con `blend` 0.0484 y 0.0872
+- **WHEN** se expande el backend de pago
+- **THEN** el primero de la lista es el de `blend` 0.0484
+- **AND** el segundo es el de `blend` 0.0872
+
+#### Scenario: Excluye el tier free
+- **GIVEN** un modelo que coincide con un patrón de `discovery.allow` pero tiene `pricing.prompt = 0` y `pricing.completion = 0`
+- **WHEN** se calculan los elegibles
+- **THEN** el modelo queda excluido
+
+#### Scenario: Exige tool-calling y contexto mínimo
+- **GIVEN** un modelo con precio positivo que no declara `tools` o cuyo `context_length` es inferior a `min_context`
+- **WHEN** se calculan los elegibles
+- **THEN** el modelo queda excluido
+
+#### Scenario: Sin coincidencias con la lista curada
+- **GIVEN** `discovery.allow` con patrones que no coinciden con ningún modelo del catálogo
+- **WHEN** se expande el backend de pago
+- **THEN** aporta cero candidatos
+- **AND** la ruta continúa con el siguiente backend declarado (el `static` final si existe)
+
+#### Scenario: Sin rotación entre expansiones
+- **GIVEN** un backend de pago con varios modelos elegibles
+- **WHEN** se expande dos veces seguidas
+- **THEN** el primer candidato es el mismo en ambas expansiones
+
+### Requirement: Lista curada de modelos de pago (`discovery.allow`)
+
+El gateway SHALL aceptar en `discovery` una lista `allow` de patrones glob aplicados sobre el `model_id` (`*` coincide con cero o más caracteres). Un backend `openrouter_paid` SHALL proponer únicamente modelos que coincidan con al menos un patrón. Un patrón vacío SHALL ser error de configuración. Un patrón válido sin coincidencias en el catálogo SHALL NOT ser error y SHALL registrarse como aviso. Si `allow` está ausente o vacío, el backend SHALL aportar cero candidatos. La lista SHALL poder modificarse sin recompilar el binario ni tocar la config de runtime.
+
+**Scenarios:**
+
+#### Scenario: El comodín absorbe versiones menores
+- **GIVEN** `allow: ["z-ai/glm-5.*-flash"]`
+- **WHEN** el catálogo contiene `z-ai/glm-5.3-flash`
+- **THEN** ese modelo es candidato
+
+#### Scenario: Patrón vacío es error
+- **GIVEN** `allow: [""]`
+- **WHEN** se carga la configuración
+- **THEN** la carga falla con un error que identifica el patrón vacío
+
+#### Scenario: Patrón sin coincidencias avisa pero no falla
+- **GIVEN** `allow: ["lab-inexistente/modelo-x"]`
+- **WHEN** se expande el backend de pago con el catálogo cargado
+- **THEN** no hay error de configuración
+- **AND** se registra un aviso con el patrón sin coincidencias
+
+### Requirement: Selección pegajosa del modelo de pago
+
+El gateway SHALL mantener el modelo de pago elegido en cada `(route, backend)` y SHALL cambiarlo solo cuando concurra alguna de estas condiciones: (a) el modelo pegajoso deja de ser elegible o queda blacklisted, en cuyo caso SHALL pasar de inmediato al más barato disponible; o (b) ha transcurrido al menos `reselect_interval_ms` (default 14400000, 4 h) desde la elección **y** el modelo más barato disponible es al menos `min_price_delta` (default 0.20) más barato en términos relativos. El refresco del catálogo (`refresh_interval_ms`) SHALL NOT, por sí solo, cambiar el modelo elegido. El estado de selección SHALL NOT persistir entre reinicios: la primera elección tras arrancar SHALL ser el modelo más barato elegible.
+
+**Scenarios:**
+
+#### Scenario: Mantiene el modelo dentro de reselect_interval_ms
+- **GIVEN** el modelo pegajoso `A` elegido hace 10 min y un candidato `B` más barato
+- **WHEN** se expande el backend de pago
+- **THEN** el primer candidato sigue siendo `A`
+
+#### Scenario: Cambia tras reselect_interval_ms si hay mejora suficiente
+- **GIVEN** el modelo pegajoso `A` elegido hace más de `reselect_interval_ms` y un candidato `B` un 30 % más barato (`min_price_delta` 0.20)
+- **WHEN** se expande el backend de pago
+- **THEN** el primer candidato pasa a ser `B`
+
+#### Scenario: No cambia si la mejora es marginal
+- **GIVEN** el modelo pegajoso `A` elegido hace más de `reselect_interval_ms` y un candidato `B` solo un 5 % más barato
+- **WHEN** se expande el backend de pago
+- **THEN** el primer candidato sigue siendo `A`
+
+#### Scenario: Cambia de inmediato si el modelo falla o desaparece
+- **GIVEN** el modelo pegajoso `A` y `A` pasa a no ser elegible (blacklisted o ausente del catálogo)
+- **WHEN** se expande el backend de pago
+- **THEN** el primer candidato es el más barato disponible
+
+#### Scenario: Tras reinicio elige el más barato
+- **GIVEN** un gateway recién arrancado sin estado de selección
+- **WHEN** se expande el backend de pago por primera vez
+- **THEN** el primer candidato es el más barato elegible de la lista curada
+
+### Requirement: Ejemplo con respaldo de pago dinámico y red de seguridad estática
+
+El fichero `gateway.yaml.example` SHALL declarar, en las rutas dinámicas (`architect`, `code`, `writer`), un backend `kind: openrouter_paid` con el `profile` correspondiente, y SHALL incluir una `discovery.allow` por defecto formada por patrones de modelos *flash* de frontera. El ejemplo SHALL conservar además un backend `static` final como último recurso. La documentación de rutas free SHALL reflejar este diseño y la lista de patrones.
+
+**Scenarios:**
+
+#### Scenario: El ejemplo usa el backend dinámico con static final
+- **GIVEN** el fichero `gateway.yaml.example`
+- **WHEN** se inspeccionan los backends de la ruta `code`
+- **THEN** hay un backend `kind: openrouter_paid` con `profile: code`
+- **AND** tras él hay un backend `kind: static` como último recurso
+- **AND** `discovery.allow` contiene el patrón `z-ai/glm-5.*-flash`
+
+### Requirement: El gate de cuota free DEBE usar tiempo de reloj real (SystemTime) para sobrevivir a suspend/resume
+El gate de cuota free MUST almacenar y comparar deadlines usando `SystemTime` (reloj de pared) en lugar de `Instant` (monotónico), porque `Instant` no avanza durante suspend/resume del sistema.
+
+#### Scenario: Gate se abre y cierra correctamente en tiempo real
+**Given** el gate está cerrado
+**When** se abre con deadline = ahora + 100ms (SystemTime)
+**Then** `quota_gate_open()` devuelve `true`
+**When** pasan 150ms en reloj real
+**Then** `quota_gate_open()` devuelve `false`
+
+#### Scenario: Gate sobrevive a suspend/resume simulado
+**Given** el gate está abierto con deadline = ahora + 1 hora (SystemTime)
+**When** el sistema "duerme" 2 horas (simulado avanzando `SystemTime` manualmente o mockeando)
+**When** el sistema "despierta"
+**Then** `quota_gate_open()` devuelve `false` (el deadline real ya pasó)
+
+#### Scenario: Gate no se abre si reset_epoch_ms es pasado
+**Given** `reset_epoch_ms` = epoch de hace 1 hora
+**When** se llama `quota_deadline(Some(reset_epoch_ms))`
+**Then** devuelve `None` (no abre gate por reset en el pasado)
+
+#### Scenario: Gate respeta MAX_QUOTA_GATE (24h)
+**Given** `reset_epoch_ms` = epoch de dentro de 30 horas
+**When** se llama `quota_deadline(Some(reset_epoch_ms))`
+**Then** deadline devuelto = ahora + 24h (acotado por MAX_QUOTA_GATE)
+
+#### Scenario: close_quota_gate cierra el gate inmediatamente
+**Given** el gate está abierto
+**When** se llama `close_quota_gate()`
+**Then** `quota_gate_open()` devuelve `false`
+
+### Requirement: `epoch_ms_to_instant` DEBE renombrarse a `epoch_ms_to_system_time` con retorno `Option<SystemTime>`
+La función de conversión de epoch milliseconds MUST devolver `SystemTime` en lugar de `Instant`.
+
+#### Scenario: Conversión de epoch ms a SystemTime
+**Given** `epoch_ms` en el futuro
+**When** se llama `epoch_ms_to_system_time(epoch_ms)`
+**Then** devuelve `Some(SystemTime)` correspondiente
+**Given** `epoch_ms` en el pasado
+**When** se llama `epoch_ms_to_system_time(epoch_ms)`
+**Then** devuelve `None`
+
+### Requirement: `next_utc_midnight` DEBE renombrarse a `next_utc_midnight_system_time` con retorno `SystemTime`
+La función que calcula la próxima medianoche UTC MUST devolver `SystemTime`.
+
+#### Scenario: Próxima medianoche UTC como SystemTime
+**When** se llama `next_utc_midnight_system_time()`
+**Then** devuelve `SystemTime` > `SystemTime::now()`
+**Then** el valor corresponde a 00:00 UTC del próximo día
+
+### Requirement: `quota_deadline` DEBE devolver `Option<SystemTime>` en lugar de `Option<Instant>`
+La función pública `quota_deadline` MUST cambiar su tipo de retorno para usar tiempo de reloj real.
+
+#### Scenario: Deadline calculado con SystemTime
+**Given** `reset_epoch_ms` válido en futuro
+**When** se llama `quota_deadline(Some(reset_epoch_ms))`
+**Then** devuelve `Some(SystemTime)` ≤ ahora + MAX_QUOTA_GATE
+**Given** `reset_epoch_ms` en pasado
+**When** se llama `quota_deadline(Some(reset_epoch_ms))`
+**Then** devuelve `None`
+
+### Requirement: `Registry::open_quota_gate` DEBE aceptar `SystemTime` en lugar de `Instant`
+El método para abrir el gate de cuota MUST recibir `SystemTime`.
+
+#### Scenario: Abrir gate con SystemTime
+**Given** registry con `respect_daily_quota = true`
+**When** se llama `open_quota_gate(deadline)` con `deadline = SystemTime::now() + 1h`
+**Then** `quota_gate_open()` devuelve `true`
+
+### Requirement: `Registry::quota_gate_open` DEBE comparar contra `SystemTime::now()`
+La verificación de si el gate está abierto MUST usar tiempo de reloj real.
+
+#### Scenario: Gate expira en tiempo real
+**Given** gate abierto con deadline = ahora + 50ms
+**When** pasan 100ms en reloj real
+**Then** `quota_gate_open()` devuelve `false`
+
+### Requirement: Tipo interno `free_quota_exhausted_until` DEBE cambiar a `RwLock<Option<SystemTime>>`
+El campo que almacena el deadline del gate de cuota free MUST usar `SystemTime`.
+
+#### Scenario: Almacenamiento de deadline en SystemTime
+**Given** registry nuevo
+**When** se inspecciona el tipo de `free_quota_exhausted_until`
+**Then** es `RwLock<Option<SystemTime>>`
+
+### Requirement: Referencia temporal única en el cálculo del deadline de cuota
+
+El cálculo del deadline del gate de cuota free MUST usar una única lectura de reloj por invocación pública. Para ello:
+
+- `next_utc_midnight_at(now: SystemTime) -> SystemTime` SHALL ser una función pura que derive el siguiente `00:00 UTC` a partir de `now`.
+- `quota_deadline_at(now: SystemTime, reset_epoch_ms: Option<u64>) -> Option<SystemTime>` SHALL ser una función pura que valide `reset_epoch_ms`, aplique el fallback de medianoche y acote a `MAX_QUOTA_GATE`, todo con el mismo `now`.
+- `epoch_ms_to_system_time_at(now: SystemTime, epoch_ms: u64) -> Option<SystemTime>` SHALL ser una función pura que devuelva `None` si el instante no es futuro respecto a `now`.
+- `quota_deadline(...)` y `epoch_ms_to_system_time(...)` SHALL conservar sus firmas públicas y SHALL obtener `SystemTime::now()` exactamente una vez antes de delegar en el helper puro correspondiente.
+- `next_utc_midnight_system_time()` SHALL eliminarse; `next_utc_midnight_at(now)` es la única fuente de la próxima medianoche UTC.
+- El comportamiento del gate MUST NOT cambiar: reset en el pasado sigue devolviendo `None` y `MAX_QUOTA_GATE` (24 h) sigue acotando el resultado.
+
+#### Scenario: Fallback de medianoche acotado a 24 horas
+- **GIVEN** un instante de referencia `now` fijo
+- **WHEN** se llama `next_utc_midnight_at(now)`
+- **THEN** el resultado es estrictamente posterior a `now`
+- **AND** la diferencia es menor o igual a 24 horas
+
+#### Scenario: Reset futuro se respeta y se acota
+- **GIVEN** un instante de referencia `now` fijo y un `reset_epoch_ms` a 2 horas de `now`
+- **WHEN** se llama `quota_deadline_at(now, Some(reset_epoch_ms))`
+- **THEN** el deadline devuelto es exactamente `now + 2h`
+
+#### Scenario: Reset a más de 24 horas se acota a MAX_QUOTA_GATE
+- **GIVEN** un instante de referencia `now` fijo y un `reset_epoch_ms` a 30 horas de `now`
+- **WHEN** se llama `quota_deadline_at(now, Some(reset_epoch_ms))`
+- **THEN** el deadline devuelto es `now + 24h`
+
+#### Scenario: Reset en el pasado no abre el gate
+- **GIVEN** un instante de referencia `now` fijo y un `reset_epoch_ms` 1 hora anterior a `now`
+- **WHEN** se llama `quota_deadline_at(now, Some(reset_epoch_ms))`
+- **THEN** devuelve `None`
+
+#### Scenario: Ausencia de reset usa la medianoche UTC
+- **GIVEN** un instante de referencia `now` fijo
+- **WHEN** se llama `quota_deadline_at(now, None)`
+- **THEN** devuelve `Some(next_utc_midnight_at(now))`
+
+#### Scenario: Retirada de `next_utc_midnight_system_time`
+- **GIVEN** el código de `src/discovery.rs`
+- **WHEN** se busca `next_utc_midnight_system_time`
+- **THEN** la función ya no existe
+- **AND** `next_utc_midnight_at(now)` sigue siendo la fuente de la próxima medianoche UTC
+
+### Requirement: La heurística de agotamiento diario documenta el efecto de un salto de reloj
+
+`headers_show_daily_exhaustion` en `src/proxy.rs` MUST incluir un comentario que indique que `SystemTime` es reloj de pared y puede saltar (ajuste NTP o cambio manual), y que la heurística compara un instante absoluto contra el horizonte, no un intervalo, por lo que un salto no invalida la decisión más allá de ese umbral.
+
+#### Scenario: Documentación presente en el código
+- **GIVEN** la función `headers_show_daily_exhaustion`
+- **WHEN** se revisa su documentación
+- **THEN** el comentario menciona NTP y la razón por la que la comparación absoluta es segura
+
+### Requirement: Heurística de agotamiento diario determinista mediante reloj inyectado
+
+`headers_show_daily_exhaustion_at(now: SystemTime, headers: &HeaderMap, reset_ms: Option<u64>) -> bool` SHALL ser una función pura en `src/proxy.rs` que decida si las cabeceras indican agotamiento **diario** usando únicamente el instante `now` recibido. La función MUST devolver `true` solo cuando se cumplan ambas condiciones:
+
+- `x-ratelimit-remaining` está presente, se puede interpretar como `f64` tras `trim()` y vale exactamente `0.0`.
+- `reset_ms` está presente y representa un instante estrictamente futuro respecto a `now`, cuya distancia a `now` es estrictamente mayor que `QUOTA_RESET_HORIZON`.
+
+En cualquier otro caso (cabecera ausente o no numérica, `remaining` distinto de cero, `reset_ms` ausente, `reset_ms` en el pasado o en el horizonte exacto) MUST devolver `false`.
+
+`headers_show_daily_exhaustion(headers: &HeaderMap, reset_ms: Option<u64>) -> bool` SHALL conservar su firma pública y SHALL obtener `SystemTime::now()` exactamente una vez antes de delegar en `headers_show_daily_exhaustion_at`.
+
+#### Scenario: `remaining` ausente
+- **GIVEN** un `now` fijo y cabeceras sin `x-ratelimit-remaining`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))` con un reset futuro lejano
+- **THEN** devuelve `false`
+
+#### Scenario: `remaining=0` sin `reset_ms`
+- **GIVEN** un `now` fijo y cabeceras con `x-ratelimit-remaining: 0` pero `reset_ms = None`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, None)`
+- **THEN** devuelve `false`
+
+#### Scenario: `reset_ms` en el pasado
+- **GIVEN** un `now` fijo, `x-ratelimit-remaining: 0` y un `reset_ms` anterior a `now`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))`
+- **THEN** devuelve `false`
+
+#### Scenario: `reset_ms` futuro dentro de `QUOTA_RESET_HORIZON`
+- **GIVEN** un `now` fijo, `x-ratelimit-remaining: 0` y un `reset_ms` posterior a `now` pero a menos de `QUOTA_RESET_HORIZON`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))`
+- **THEN** devuelve `false`
+
+#### Scenario: `reset_ms` futuro más allá de `QUOTA_RESET_HORIZON`
+- **GIVEN** un `now` fijo, `x-ratelimit-remaining: 0` y un `reset_ms` posterior a `now` y a más de `QUOTA_RESET_HORIZON`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))`
+- **THEN** devuelve `true`
+
+#### Scenario: `reset_ms` exactamente en el horizonte
+- **GIVEN** un `now` fijo, `x-ratelimit-remaining: 0` y un `reset_ms` igual a `now + QUOTA_RESET_HORIZON`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))`
+- **THEN** devuelve `false`, porque la comparación es estricta (`>`)
+
+#### Scenario: `remaining=0.0` con espacios
+- **GIVEN** un `now` fijo y la cabecera `x-ratelimit-remaining: " 0.0 "`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))` con un reset a más de `QUOTA_RESET_HORIZON`
+- **THEN** devuelve `true`
+
+#### Scenario: `remaining` no numérico
+- **GIVEN** un `now` fijo y la cabecera `x-ratelimit-remaining: "n/a"`
+- **WHEN** se llama `headers_show_daily_exhaustion_at(now, headers, Some(reset_ms))` con un reset a más de `QUOTA_RESET_HORIZON`
+- **THEN** devuelve `false`
+
+#### Scenario: El envoltorio público lee el reloj una sola vez y delega
+- **GIVEN** unas cabeceras y un `reset_ms` dados
+- **WHEN** se llama `headers_show_daily_exhaustion(headers, reset_ms)`
+- **THEN** obtiene `SystemTime::now()` exactamente una vez
+- **AND** el resultado coincide con `headers_show_daily_exhaustion_at(now, headers, reset_ms)` para ese `now`

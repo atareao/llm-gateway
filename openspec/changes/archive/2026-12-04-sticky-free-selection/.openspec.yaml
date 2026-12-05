@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-03
+goal: Selección pegajosa (best-first) del tier openrouter_free por defecto;
+  rotación round-robin opt-in con discovery.rotation

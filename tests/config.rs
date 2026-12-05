@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use llm_gateway_rs::config::{Protocol, load};
+use llm_gateway_rs::config::{BackendKind, DEFAULT_RESELECT_INTERVAL_MS, Profile, Protocol, load};
 
 const VALID_YAML: &str = r#"
 route:
@@ -37,10 +37,13 @@ fn valid_config_loads_routes_and_backends_in_order() {
     assert_eq!(route.name, "mech-writer");
     assert_eq!(route.backend.len(), 2);
     assert_eq!(route.backend[0].base_url, "http://localhost:11434/v1");
-    assert_eq!(route.backend[0].model, "qwen2.5:7b-instruct");
+    assert_eq!(
+        route.backend[0].model.as_deref(),
+        Some("qwen2.5:7b-instruct")
+    );
     assert_eq!(route.backend[0].api_key_env, None);
     assert_eq!(route.backend[1].base_url, "https://openrouter.ai/api/v1");
-    assert_eq!(route.backend[1].model, "qwen/qwen3-8b");
+    assert_eq!(route.backend[1].model.as_deref(), Some("qwen/qwen3-8b"));
     assert_eq!(
         route.backend[1].api_key_env.as_deref(),
         Some("OPENROUTER_API_KEY")
@@ -580,4 +583,397 @@ fn invalid_yaml_reports_line_information() {
         msg.contains("line"),
         "error must include line information, got: {msg}"
     );
+    assert!(
+        msg.contains("column"),
+        "error must include column information, got: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Backends dinámicos `openrouter_free` (change add-openrouter-free-routing)
+// ---------------------------------------------------------------------------
+
+const DYNAMIC_YAML: &str = r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+          min_context: 32768
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+"#;
+
+/// Scenario: Backend dinámico válido → se acepta con perfil `code`.
+#[test]
+fn dynamic_backend_is_accepted_with_profile() {
+    let file = write_temp(DYNAMIC_YAML);
+
+    let config = load(file.path()).expect("config dinámica válida debe cargar");
+
+    let dynamic = &config.route[0].backend[0];
+    assert_eq!(dynamic.kind, BackendKind::OpenrouterFree);
+    assert_eq!(dynamic.profile, Some(Profile::Code));
+    assert_eq!(dynamic.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(dynamic.api_key_env.as_deref(), Some("OPENROUTER_API_KEY"));
+    assert_eq!(dynamic.model, None, "un backend dinámico ignora `model`");
+
+    let discovery = dynamic
+        .discovery
+        .as_ref()
+        .expect("el bloque discovery debe conservarse");
+    assert_eq!(discovery.refresh_interval_ms, 300_000);
+    assert_eq!(discovery.blacklist_cooldown_ms, 60_000);
+    assert_eq!(discovery.min_context, Some(32_768));
+}
+
+/// Scenario: Backend estático sin `kind` → se interpreta como `static`.
+#[test]
+fn backend_without_kind_defaults_to_static() {
+    let file = write_temp(VALID_YAML);
+
+    let config = load(file.path()).expect("config estática válida debe cargar");
+
+    for backend in &config.route[0].backend {
+        assert_eq!(
+            backend.kind,
+            BackendKind::Static,
+            "sin `kind`, el backend debe ser estático"
+        );
+    }
+    assert_eq!(
+        config.route[0].backend[0].model.as_deref(),
+        Some("qwen2.5:7b-instruct")
+    );
+}
+
+/// Scenario: Backend dinámico sin `profile` → perfil por defecto `code`.
+#[test]
+fn dynamic_backend_defaults_profile_to_code() {
+    let yaml = r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+"#;
+    let file = write_temp(yaml);
+
+    let config = load(file.path()).expect("config dinámica sin profile debe cargar");
+
+    let backend = &config.route[0].backend[0];
+    assert_eq!(
+        backend.profile, None,
+        "sin `profile`, el campo queda en None"
+    );
+    assert_eq!(
+        backend.profile(),
+        Profile::Code,
+        "el perfil efectivo por defecto de un backend dinámico es `code`"
+    );
+}
+
+/// Scenario: Backend estático sin `model` → error nombrando ruta y backend.
+#[test]
+fn static_backend_without_model_is_rejected() {
+    let yaml = r#"
+route:
+  - name: mech-writer
+    backend:
+      - kind: static
+        base_url: "http://static-no-model.invalid/v1"
+"#;
+    let file = write_temp(yaml);
+
+    let err = load(file.path()).expect_err("static sin model debe fallar");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("mech-writer"),
+        "el error debe nombrar la ruta, got: {msg}"
+    );
+    assert!(
+        msg.contains("static-no-model"),
+        "el error debe nombrar el backend, got: {msg}"
+    );
+}
+
+/// Scenario: Backend dinámico sin `api_key_env` → error nombrando el backend.
+#[test]
+fn dynamic_backend_without_api_key_env_is_rejected() {
+    let yaml = r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        base_url: "http://dynamic-no-key.invalid/v1"
+"#;
+    let file = write_temp(yaml);
+
+    let err = load(file.path()).expect_err("dinámico sin api_key_env debe fallar");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("dynamic-no-key"),
+        "el error debe nombrar el backend afectado, got: {msg}"
+    );
+}
+
+/// Scenario: Perfil inválido → error listando los perfiles admitidos.
+#[test]
+fn invalid_profile_is_rejected_listing_admitted_profiles() {
+    let yaml = r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        profile: cualquiera
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+"#;
+    let file = write_temp(yaml);
+
+    let err = load(file.path()).expect_err("perfil inválido debe fallar");
+    let msg = format!("{err:#}");
+    for profile in ["architect", "code", "writer"] {
+        assert!(
+            msg.contains(profile),
+            "el error debe listar el perfil `{profile}`, got: {msg}"
+        );
+    }
+}
+
+/// Lista curada por defecto, en el orden exacto del change.
+const CURATED_ALLOW: [&str; 7] = [
+    "deepseek/deepseek-v4.1-flash*",
+    "z-ai/glm-5.*-flash",
+    "qwen/qwen3.7-flash",
+    "tencent/hy4-flash",
+    "inclusionai/ling-3.1-flash",
+    "nvidia/nemotron-3.5-lightning",
+    "minimax/minimax-m3.*-flash",
+];
+
+/// Scenario: El ejemplo usa el backend dinámico de pago con la lista curada y
+/// un `static` final como último recurso.
+#[test]
+fn example_config_uses_paid_backend_with_curated_allow_and_static_resort() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gateway.yaml.example");
+    let config = load(&path).expect("gateway.yaml.example debe cargar");
+
+    let expected_allow: Vec<String> = CURATED_ALLOW.iter().map(|p| (*p).to_owned()).collect();
+
+    for (route_name, profile) in [
+        ("architect", Profile::Architect),
+        ("code", Profile::Code),
+        ("writer", Profile::Writer),
+    ] {
+        let route = config
+            .route
+            .iter()
+            .find(|route| route.name == route_name)
+            .unwrap_or_else(|| panic!("falta la ruta '{route_name}'"));
+
+        let paid = route
+            .backend
+            .iter()
+            .find(|backend| backend.kind == BackendKind::OpenrouterPaid)
+            .unwrap_or_else(|| {
+                panic!("la ruta '{route_name}' no declara un backend openrouter_paid")
+            });
+
+        assert_eq!(
+            paid.profile,
+            Some(profile),
+            "perfil de la ruta '{route_name}'"
+        );
+        assert_eq!(
+            paid.api_key_env.as_deref(),
+            Some("OPENROUTER_API_KEY"),
+            "el respaldo de pago necesita api_key_env en '{route_name}'"
+        );
+
+        let discovery = paid
+            .discovery
+            .as_ref()
+            .unwrap_or_else(|| panic!("el backend de pago de '{route_name}' no tiene discovery"));
+        assert_eq!(
+            discovery.allow, expected_allow,
+            "la lista curada de '{route_name}' debe ser la del change y en su orden"
+        );
+        assert_eq!(
+            discovery.reselect_interval_ms, DEFAULT_RESELECT_INTERVAL_MS,
+            "la cadencia de reselección de '{route_name}' debe ser 4 h"
+        );
+        assert_eq!(discovery.min_context, Some(32_768));
+
+        let last = route.backend.last().expect("la ruta tiene backends");
+        assert_eq!(
+            last.kind,
+            BackendKind::Static,
+            "tras el backend de pago debe quedar un `static` final en '{route_name}'"
+        );
+        assert!(
+            last.model.as_deref().is_some_and(|m| !m.is_empty()),
+            "el `static` final de '{route_name}' necesita un `model`"
+        );
+    }
+}
+
+// --- Grupo 6 (#39): bloque `observability` con `events` (opt-out del ledger) ---
+
+/// Config válida con el bloque `observability` desactivando los eventos.
+const CONFIG_EVENTS_FALSE: &str = r#"
+route:
+  - name: mech-writer
+    backend:
+      - base_url: "http://localhost:11434/v1"
+        model: "qwen2.5:7b-instruct"
+observability:
+  events: false
+"#;
+
+/// Config válida con el bloque `observability` pero sin el campo `events`.
+const CONFIG_EVENTS_ABSENT: &str = r#"
+route:
+  - name: mech-writer
+    backend:
+      - base_url: "http://localhost:11434/v1"
+        model: "qwen2.5:7b-instruct"
+observability: {}
+"#;
+
+/// 6.1: `observability.events: false` se parsea tal cual.
+#[test]
+fn observability_events_false_is_parsed() {
+    let file = write_temp(CONFIG_EVENTS_FALSE);
+
+    let config = load(file.path()).expect("config con events=false debe cargar");
+
+    let observability = config
+        .observability
+        .as_ref()
+        .expect("el bloque observability se parsea");
+    assert!(
+        !observability.events,
+        "events: false debe parsearse como false"
+    );
+}
+
+/// 6.1: sin campo `events` dentro del bloque, el default es `true`.
+#[test]
+fn observability_events_absent_defaults_to_true() {
+    let file = write_temp(CONFIG_EVENTS_ABSENT);
+
+    let config = load(file.path()).expect("config sin events debe cargar");
+
+    let observability = config
+        .observability
+        .as_ref()
+        .expect("el bloque observability se parsea");
+    assert!(
+        observability.events,
+        "events ausente dentro del bloque debe quedar a true"
+    );
+}
+
+/// 6.1: sin bloque `observability` por completo, los eventos del ledger
+/// siguen activos (`ledger_events_enabled()` resuelve el default).
+#[test]
+fn observability_block_absent_enables_events_by_default() {
+    let file = write_temp(VALID_YAML);
+
+    let config = load(file.path()).expect("config válida");
+
+    assert!(
+        config.ledger_events_enabled(),
+        "sin bloque observability los eventos del ledger quedan activos"
+    );
+}
+
+/// 6.1: el flag resuelto respeta el opt-out explícito.
+#[test]
+fn ledger_events_enabled_resolves_explicit_optout() {
+    let file = write_temp(CONFIG_EVENTS_FALSE);
+
+    let config = load(file.path()).expect("config con events=false debe cargar");
+
+    assert!(
+        !config.ledger_events_enabled(),
+        "events: false debe desactivar los eventos del ledger"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Selección pegajosa del tier free (change sticky-free-selection)
+// ---------------------------------------------------------------------------
+
+/// 1.1: sin `rotation` en `discovery`, el default es selección pegajosa y el
+/// resto de campos conserva sus defaults.
+#[test]
+fn discovery_rotation_defaults_to_false() {
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+"#;
+    let file = write_temp(yaml);
+
+    let config = load(file.path()).expect("config free válida");
+
+    let discovery = config.route[0].backend[0]
+        .discovery
+        .as_ref()
+        .expect("el bloque discovery debe conservarse");
+    assert!(
+        !discovery.rotation,
+        "sin `rotation` el tier free debe ser pegajoso"
+    );
+    assert_eq!(
+        discovery.refresh_interval_ms, 300_000,
+        "el default de `rotation` no altera el resto de campos"
+    );
+}
+
+/// 1.1: `rotation: true` se parsea sin alterar el resto de campos.
+#[test]
+fn discovery_rotation_true_is_parsed() {
+    let yaml = r#"
+route:
+  - name: free-code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          rotation: true
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+"#;
+    let file = write_temp(yaml);
+
+    let config = load(file.path()).expect("config free válida");
+
+    let discovery = config.route[0].backend[0]
+        .discovery
+        .as_ref()
+        .expect("el bloque discovery debe conservarse");
+    assert!(
+        discovery.rotation,
+        "`rotation: true` debe activar el round-robin"
+    );
+    assert_eq!(discovery.refresh_interval_ms, 300_000);
+    assert_eq!(discovery.blacklist_cooldown_ms, 60_000);
 }
