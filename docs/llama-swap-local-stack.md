@@ -2,29 +2,24 @@
 
 ## Qué es
 
-Las rutas `local-*` del gateway ya no hablan con Ollama (`:11434`) sino con
-**llama-swap** (`127.0.0.1:9292`), un proxy que arranca y para `llama-server`
-bajo demanda. Motivo: llama.cpp soporta arquitecturas nuevas (Qwen4) antes que
-Ollama, y permite control fino de VRAM/contexto.
+Las rutas `local-*` del gateway ya no hablan con Ollama (`:11434`) sino con **llama-swap** (`127.0.0.1:9292`), un proxy que arranca y para `llama-server` bajo demanda. Motivo: llama.cpp soporta arquitecturas nuevas (Qwen4) antes que Ollama, y permite control fino de VRAM/contexto.
 
-Desde la fase 2, Ollama está retirado y todos los consumidores hablan `/v1`
-(ver [`docs/retirar-ollama-fase2.md`](retirar-ollama-fase2.md)).
+Desde la fase 2, Ollama está retirado y todos los consumidores hablan `/v1` (ver [`docs/retirar-ollama-fase2.md`](retirar-ollama-fase2.md)).
 
 ## Arquitectura
 
 ```
 cliente (OpenCode, crush, minuet...)
    └─ llm-gateway :4010  ── ruta local-* ──►  llama-swap :9292
-                                                └─ llama-server hijo (puerto 5800+n)
-                                                     └─ GPU (un modelo a la vez)
+                                                 └─ llama-server hijo (puerto 5800+n)
+                                                      └─ GPU (un modelo a la vez)
 
 llama-embed :9093  ──► embeddings bge-m3 (siempre residente)
 consumidores /v1 (fish, dms, graphrag) ──► llama-swap :9292 (chat)
 ```
 
 - El gateway solo cambia de `base_url`; no hay cambios de código Rust.
-- `x-gateway-backend` en la respuesta indica qué backend sirvió la petición
-  (`http://127.0.0.1:9292/v1#<modelo>` o el de pago si hubo failover).
+- `x-gateway-backend` en la respuesta indica qué backend sirvió la petición (`http://127.0.0.1:9292/v1#<modelo>` o el de pago si hubo failover).
 
 ## Ficheros implicados
 
@@ -40,8 +35,7 @@ consumidores /v1 (fish, dms, graphrag) ──► llama-swap :9292 (chat)
 
 1. `llama-swap` escucha en `:9292` y conoce 6 modelos.
 2. Al recibir una petición con `model: <id>`, si ese modelo no está cargado:
-   para el proceso anterior (una GPU, un modelo), arranca `llama-server` con su
-   `cmd`, espera `GET /health` y reenvía la petición.
+   para el proceso anterior (una GPU, un modelo), arranca `llama-server` con su `cmd`, espera `GET /health` y reenvía la petición.
 3. Tras `ttl` segundos sin uso, para el proceso y libera la VRAM.
 
 Modelos y flags relevantes:
@@ -52,12 +46,10 @@ Modelos y flags relevantes:
 | `qwen3:8b-nothink` | blob de `ollama-data` (GGUF) | `-c 40960`, `--chat-template-kwargs '{"enable_thinking": false}'`, sampling de Qwen3 |
 | `qwen2.5-coder:7b` | blob de `ollama-data` (GGUF) | `-c 32768` |
 | `gemma3:4b` | blob de `ollama-data` (GGUF) | `--mmproj`, sampling de Gemma 3 |
-| `nemotron-3.5-bolt:e4b` | blob de `ollama-data` (GGUF) | `--mmproj`, `--spec-draft-model` (MTP), `-c 64000` |
+| `nemotron-3.5-bolt:e4b` | blob de `ollama-data` (GGUF) | `--mmproj`, `--spec-draft-model` (MTP), `-c 96000` |
 | `qwen4` | `/data/models/qwen4-35b/...REAP50` | `--ple` (tabla n-gram), `-lm mmap -lzm on`, KV `q8_0`, `-c 32768` |
 
-Los GGUF se montan **read-only** desde el volumen `ollama-data` (`/ollama`),
-sin duplicar disco; ese volumen se conserva tras retirar Ollama porque es el
-origen de los blobs GGUF. `/data/models` se monta en `/models-extra`.
+Los GGUF se montan **read-only** desde el volumen `ollama-data` (`/ollama`), sin duplicar disco; ese volumen se conserva tras retirar Ollama porque es el origen de los blobs GGUF. `/data/models` se monta en `/models-extra`.
 
 ## Operación
 
@@ -85,8 +77,7 @@ systemctl --user restart llama-swap
 systemctl --user stop llama-swap
 ```
 
-Los quadlets están enlazados en `~/.config/containers/systemd/` con
-`WantedBy=default.target` (arrancan con la sesión).
+Los quadlets están enlazados en `~/.config/containers/systemd/` con `WantedBy=default.target` (arrancan con la sesión).
 
 ## Verificación realizada (fase 1, 2026-12-05)
 
@@ -102,33 +93,23 @@ Los quadlets están enlazados en `~/.config/containers/systemd/` con
 
 ## Decisiones
 
-- **Un modelo a la vez**: 16 GB de VRAM. `ttl: 600` para no tener la GPU ocupada
-  indefinidamente.
-- **Plantillas Jinja del GGUF** (`--jinja`), no las plantillas Go de Ollama: son
-  formatos distintos. `qwen3:8b-nothink` se replica desactivando thinking con
-  `--chat-template-kwargs`, no con una plantilla propia.
-- **Sin `warmup`**: el warmup de `local-nemotron` recargaba cada 4 min y competía
-  con el swap; el primer token paga el arranque en frío.
-- **`qwen4` a 32K** (no 128K): con la tabla n-gram y KV `q8_0`, 128K dejaba la
-  VRAM al límite y el swap necesita margen.
-- **Embeddings fuera de llama-swap** (fase 2): un `llama-server --embeddings`
-  dedicado en `:9093` evita swaps entre embeddings y chat.
+- **Un modelo a la vez**: 16 GB de VRAM. `ttl: 600` para no tener la GPU ocupada indefinidamente.
+- **Plantillas Jinja del GGUF** (`--jinja`), no las plantillas Go de Ollama: son formatos distintos. `qwen3:8b-nothink` se replica desactivando thinking con `--chat-template-kwargs`, no con una plantilla propia.
+- **Sin `warmup`**: el warmup de `local-nemotron` recargaba cada 4 min y competía con el swap; el primer token paga el arranque en frío.
+- **`qwen4` a 32K** (no 128K): con la tabla n-gram y KV `q8_0`, 128K dejaba la VRAM al límite y el swap necesita margen.
+- **Embeddings fuera de llama-swap** (fase 2): un `llama-server --embeddings` dedicado en `:9093` evita swaps entre embeddings y chat.
+
+- **`model_stuck` mide inactividad, no tiempo cargado** (2026-12-05): alertaba con el
+  modelo en uso continuo (435 peticiones en 30 min). Ahora compara `ALERT_LOADED_MAX_SECONDS`
+  con la última actividad del modelo en `/api/metrics/activity`. El contexto de nemotron
+  sube a 96k: los `400` observados eran prompts de 64.103 tokens contra `-c 64000`.
 
 ## Riesgos y limitaciones
 
 - El primer token de cada modelo tras el TTL tarda según su tamaño (6–44 s).
-- `local-writer`, `local-deepseek` y `local-agent` comparten `qwen3:8b-nothink`:
-  el swap es gratis entre ellas (mismo proceso).
-- `llama-embed` ocupa ~0,75 GB de VRAM de forma permanente; con `qwen4` hay
-  margen, pero no para dos modelos grandes a la vez.
+- `local-writer`, `local-deepseek` y `local-agent` comparten `qwen3:8b-nothink`: el swap es gratis entre ellas (mismo proceso).
+- `llama-embed` ocupa ~0,75 GB de VRAM de forma permanente; con `qwen4` hay margen, pero no para dos modelos grandes a la vez.
 
 ## Monitorización y alertas
 
-`llama/llama-swap-alert.{sh,service,timer}` (repo `podman-quadlets`) vigila
-`/metrics`, `/v1/models` y `/api/metrics/activity` cada 5 minutos: caída del servicio,
-VRAM alta sostenida (`ALERT_VRAM_PCT=92`), swap en el host, temperatura, modelo cargado
-sin actividad real más de `ALERT_LOADED_MAX_SECONDS=1800` (última fila de actividad por
-modelo; si no hay filas, usa el instante en que el script lo vio cargado) y reinicio del
-contenedor. Notifica al `journal` siempre (`notify-send` como extra), con `NTFY_URL`
-opcional. Estado en `~/.local/state/llama-swap-alert/state.json`; instalación y umbrales
-en `llama/README.md` de `podman-quadlets`.
+`llama/llama-swap-alert.{sh,service,timer}` (repo `podman-quadlets`) vigila `/metrics`, `/v1/models` y `/api/metrics/activity` cada 5 minutos: caída del servicio, VRAM alta sostenida (`ALERT_VRAM_PCT=92`), swap en el host, temperatura, modelo cargado sin actividad real más de `ALERT_LOADED_MAX_SECONDS=1800` (última fila de actividad por modelo; si no hay filas, usa el instante en que el script lo vio cargado) y reinicio del contenedor. Notifica al `journal` siempre (`notify-send` como extra), con `NTFY_URL` opcional. Estado en `~/.local/state/llama-swap-alert/state.json`; instalación y umbrales en `llama/README.md` de `podman-quadlets`.
