@@ -1,4 +1,16 @@
 # Changelog
+## [0.6.2] - 2026-12-06
+
+### Bug Fixes
+
+- *(gateway)* Límite de cuerpo configurable en /v1/chat/completions
+
+### Documentation
+
+- *(llama)* Alertas por inactividad y contexto de nemotron a 96k
+- *(llama)* Nemotron a 96k y model_stuck por inactividad
+- *(llama)* Nemotron a 96k y model_stuck sin reformatear
+- *(llama)* Sathi 1.26 con provider openai legacy_ollama
 ## [0.6.1] - 2026-12-05
 
 ### Documentation
