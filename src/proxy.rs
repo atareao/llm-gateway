@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -161,8 +161,15 @@ impl AppState {
 
 /// Construye el router de la aplicación.
 pub fn router(state: AppState) -> Router {
+    // El límite se aplica solo a la ruta con cuerpo: `/v1/models`, `/healthz` y
+    // `/metrics` conservan el comportamiento previo.
+    let max_request_bytes = state.config.limits.max_request_bytes;
+
     Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions).layer(DefaultBodyLimit::max(max_request_bytes)),
+        )
         .route("/v1/models", get(list_models))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
@@ -215,9 +222,17 @@ async fn chat_completions(
     link_remote_parent(&span, &headers);
 
     let handler_span = span.clone();
-    handle_chat_completions(state, body, request_id, &handler_span)
-        .instrument(span)
-        .await
+    handle_chat_completions(
+        state,
+        body,
+        request_id,
+        headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        &handler_span,
+    )
+    .instrument(span)
+    .await
 }
 
 /// Cuerpo del handler, cubierto por el span de servidor que crea
@@ -226,12 +241,31 @@ async fn handle_chat_completions(
     state: AppState,
     body: Result<Json<Value>, JsonRejection>,
     request_id: String,
+    content_length: Option<&str>,
     span: &tracing::Span,
 ) -> Response {
     let started = Instant::now();
 
     let body = match body {
         Ok(Json(body)) => body,
+        // Solo el fallo por límite es un 413: un error de lectura del cuerpo
+        // (`UnknownBodyError`) sigue siendo `400 invalid_request`.
+        Err(JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_),
+        ))) => {
+            let limit = state.config.limits.max_request_bytes;
+            state.metrics.record_global(GlobalOutcome::InvalidRequest);
+            tracing::warn!(
+                request_id = %request_id,
+                limit,
+                content_length = content_length.unwrap_or("<ausente>"),
+                "cuerpo de petición demasiado grande"
+            );
+            return with_request_id(
+                AppError::PayloadTooLarge { limit }.into_response(),
+                &request_id,
+            );
+        }
         Err(rejection) => {
             state.metrics.record_global(GlobalOutcome::InvalidRequest);
             tracing::warn!(
@@ -3326,6 +3360,7 @@ route:
             state,
             body,
             "req-ledger-nostream".to_owned(),
+            None,
             &tracing::Span::none(),
         )
         .await;

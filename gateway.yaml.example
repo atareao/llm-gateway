@@ -174,3 +174,12 @@ route:
 #       metrics: true
 #       logs: true
 #       traces: true
+
+# Límite del cuerpo de las peticiones (top-level, opcional).
+# El gateway bufferiza el JSON completo de /v1/chat/completions para reescribir
+# `model`; este es el tope de ese buffer. Al superarlo responde
+# 413 con `code: payload_too_large`. Ver docs/request-body-limit.md.
+# limits:
+#   # Bytes máximos del cuerpo de /v1/chat/completions.
+#   # Default: 33554432 (32 MiB). `0` es error al arrancar.
+#   max_request_bytes: 33554432

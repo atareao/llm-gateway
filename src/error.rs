@@ -34,6 +34,12 @@ pub enum AppError {
     /// La petición exigía un `tool_call` y ningún backend lo devolvió.
     #[error("no backend returned a tool call for model '{model}' after {attempts} attempt(s)")]
     NoToolCallFromAllBackends { model: String, attempts: usize },
+
+    /// El cuerpo de la petición supera `limits.max_request_bytes`.
+    #[error(
+        "request body exceeds the configured limit of {limit} bytes; raise limits.max_request_bytes"
+    )]
+    PayloadTooLarge { limit: usize },
 }
 
 impl IntoResponse for AppError {
@@ -55,6 +61,11 @@ impl IntoResponse for AppError {
             AppError::NoToolCallFromAllBackends { .. } => {
                 (StatusCode::BAD_GATEWAY, "api_error", "no_tool_call")
             }
+            AppError::PayloadTooLarge { .. } => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "payload_too_large",
+            ),
         };
 
         let body = Json(json!({
