@@ -882,7 +882,7 @@ impl Drop for BlacklistGaugeGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Backend, GatewayConfig, Route, Warmup};
+    use crate::config::{Backend, GatewayConfig, Limits, Route, Warmup};
 
     /// Construye una config con una ruta y un backend; si `warmup`, lo declara.
     ///
@@ -908,6 +908,7 @@ mod tests {
                 }],
             }],
             observability: None,
+            limits: Limits::default(),
         }
     }
 
@@ -1209,6 +1210,7 @@ mod tests {
                 }],
             }],
             observability: None,
+            limits: Limits::default(),
         }
     }
 
