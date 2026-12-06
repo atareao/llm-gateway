@@ -52,7 +52,7 @@ Modelos y flags relevantes:
 | `qwen3:8b-nothink` | blob de `ollama-data` (GGUF) | `-c 40960`, `--chat-template-kwargs '{"enable_thinking": false}'`, sampling de Qwen3 |
 | `qwen2.5-coder:7b` | blob de `ollama-data` (GGUF) | `-c 32768` |
 | `gemma3:4b` | blob de `ollama-data` (GGUF) | `--mmproj`, sampling de Gemma 3 |
-| `nemotron-3.5-bolt:e4b` | blob de `ollama-data` (GGUF) | `--mmproj`, `--spec-draft-model` (MTP), `-c 64000` |
+| `nemotron-3.5-bolt:e4b` | blob de `ollama-data` (GGUF) | `--mmproj`, `--spec-draft-model` (MTP), `-c 96000` |
 | `qwen4` | `/data/models/qwen4-35b/...REAP50` | `--ple` (tabla n-gram), `-lm mmap -lzm on`, KV `q8_0`, `-c 32768` |
 
 Los GGUF se montan **read-only** desde el volumen `ollama-data` (`/ollama`),
@@ -113,8 +113,16 @@ Los quadlets están enlazados en `~/.config/containers/systemd/` con
   VRAM al límite y el swap necesita margen.
 - **Embeddings fuera de llama-swap** (fase 2): un `llama-server --embeddings`
   dedicado en `:9093` evita swaps entre embeddings y chat.
+- **`model_stuck` mide inactividad, no tiempo cargado** (2026-12-05): alertaba con el
+  modelo en uso continuo (435 peticiones en 30 min). Ahora compara `ALERT_LOADED_MAX_SECONDS`
+  con la última actividad del modelo en `/api/metrics/activity`. El contexto de nemotron
+  sube a 96k: los `400` observados eran prompts de 64.103 tokens contra `-c 64000`.
 
-## Riesgos y limitaciones
+- **Sathi.AI actualizado a 1.26.49** (2026-12-05): la versión anterior parcheada solo
+  entendía `ollama.js`, retirado upstream. Usa el provider genérico `openai` con instancia
+  `legacy_ollama` (`ollamaUrl=http://127.0.0.1:9292`) y `aiModel` con formato
+  `legacy_ollama|<modelo>`; sin clave de API. Tras cambiar de revisión hay que reiniciar
+  `dms.service` (la caché QML falla con `File name case mismatch`).
 
 - El primer token de cada modelo tras el TTL tarda según su tamaño (6–44 s).
 - `local-writer`, `local-deepseek` y `local-agent` comparten `qwen3:8b-nothink`:
@@ -125,8 +133,10 @@ Los quadlets están enlazados en `~/.config/containers/systemd/` con
 ## Monitorización y alertas
 
 `llama/llama-swap-alert.{sh,service,timer}` (repo `podman-quadlets`) vigila
-`/metrics` y `/v1/models` cada 5 minutos: caída del servicio, VRAM alta sostenida,
-swap en el host, temperatura, modelo cargado más allá del TTL y reinicio del contenedor.
-Notifica por `notify-send`/`journal`, con `NTFY_URL` opcional. Estado en
-`~/.local/state/llama-swap-alert/state.json`; instalación y umbrales en
-`llama/README.md` de `podman-quadlets`.
+`/metrics`, `/v1/models` y `/api/metrics/activity` cada 5 minutos: caída del servicio,
+VRAM alta sostenida (`ALERT_VRAM_PCT=92`), swap en el host, temperatura, modelo cargado
+sin actividad real más de `ALERT_LOADED_MAX_SECONDS=1800` (última fila de actividad por
+modelo; si no hay filas, usa el instante en que el script lo vio cargado) y reinicio del
+contenedor. Notifica al `journal` siempre (`notify-send` como extra), con `NTFY_URL`
+opcional. Estado en `~/.local/state/llama-swap-alert/state.json`; instalación y umbrales
+en `llama/README.md` de `podman-quadlets`.

@@ -27,6 +27,9 @@ pub const DEFAULT_RESELECT_INTERVAL_MS: u64 = 4 * 60 * 60 * 1_000;
 /// Mejora relativa por defecto exigida para cambiar de modelo de pago (20 %).
 pub const DEFAULT_MIN_PRICE_DELTA: f64 = 0.20;
 
+/// Tope por defecto del cuerpo de la petición (32 MiB).
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
 /// Configuración completa del gateway.
 #[derive(Debug, Deserialize)]
 pub struct GatewayConfig {
@@ -34,6 +37,33 @@ pub struct GatewayConfig {
     pub route: Vec<Route>,
     /// Bloque opcional de observabilidad (exportación OTLP).
     pub observability: Option<Observability>,
+    /// Bloque opcional de límites del gateway; ausente ⇒ defaults.
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// Límites del gateway.
+#[derive(Debug, Deserialize)]
+pub struct Limits {
+    /// Tamaño máximo (en bytes) del cuerpo de `POST /v1/chat/completions`. Por
+    /// defecto [`DEFAULT_MAX_REQUEST_BYTES`]. Debe ser mayor que cero: el
+    /// límite no se puede desactivar.
+    #[serde(default = "default_max_request_bytes")]
+    pub max_request_bytes: usize,
+}
+
+/// Valor por defecto de `limits.max_request_bytes`
+/// ([`DEFAULT_MAX_REQUEST_BYTES`]).
+fn default_max_request_bytes() -> usize {
+    DEFAULT_MAX_REQUEST_BYTES
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_request_bytes: default_max_request_bytes(),
+        }
+    }
 }
 
 impl GatewayConfig {
@@ -424,6 +454,12 @@ fn yaml_error(err: serde_saphyr::Error, path: &Path) -> anyhow::Error {
 /// descubrimiento debe ser coherente por `base_url`, y el bloque opcional
 /// `observability.otlp` debe ser coherente.
 fn validate(config: &GatewayConfig) -> Result<()> {
+    // El límite del cuerpo no se puede desactivar: `0` dejaría toda petición
+    // con cuerpo fuera, así que se rechaza en la carga.
+    if config.limits.max_request_bytes == 0 {
+        bail!("config: limits.max_request_bytes = 0; debe ser mayor que 0");
+    }
+
     // D5: el catálogo de descubrimiento es único por `base_url`, así que todos
     // los backends dinámicos que la comparten deben refrescarlo con el mismo
     // TTL efectivo. Se conserva el primero visto para que el error determinista
@@ -1256,5 +1292,86 @@ route:
 
         assert!(message.contains("mech-code"), "message: {message}");
         assert!(message.contains("min_price_delta"), "message: {message}");
+    }
+}
+
+/// Tests del bloque opcional `limits` (tope del cuerpo de la petición).
+///
+/// Viven en su propio módulo para no tocar el módulo `tests` existente: la
+/// validación de `max_request_bytes: 0` se ejerce a través de [`load`], que es
+/// el punto de carga que usa `main` (no hay helper público para parsear un YAML
+/// en memoria sin pasar por el sistema de ficheros).
+#[cfg(test)]
+mod limits_config_tests {
+    use std::io::Write;
+
+    use super::{DEFAULT_MAX_REQUEST_BYTES, load};
+
+    fn write_temp(contents: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::Builder::new()
+            .suffix(".yaml")
+            .tempfile()
+            .expect("create temp file");
+        file.write_all(contents.as_bytes())
+            .expect("write temp file");
+        file.flush().expect("flush temp file");
+        file
+    }
+
+    /// YAML mínimo válido; `limits_block` a `None` omite el bloque `limits`.
+    fn config_yaml(limits_block: Option<&str>) -> String {
+        let limits = limits_block
+            .map(|block| format!("limits:\n{block}\n"))
+            .unwrap_or_default();
+        format!(
+            r#"
+route:
+  - name: mech-writer
+    backend:
+      - base_url: "http://127.0.0.1:11434/v1"
+        model: "qwen2.5:7b-instruct"
+{limits}"#
+        )
+    }
+
+    /// Scenario: sin bloque `limits` → default de 32 MiB.
+    #[test]
+    fn missing_limits_block_uses_default_max_request_bytes() {
+        let file = write_temp(&config_yaml(None));
+
+        let config = load(file.path()).expect("un YAML sin `limits` debe cargar");
+
+        assert_eq!(
+            config.limits.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES,
+            "sin bloque `limits` se aplica el default"
+        );
+        assert_eq!(
+            DEFAULT_MAX_REQUEST_BYTES, 33_554_432,
+            "el default documentado es 32 MiB"
+        );
+    }
+
+    /// Scenario: límite explícito se deserializa tal cual.
+    #[test]
+    fn explicit_max_request_bytes_is_parsed() {
+        let file = write_temp(&config_yaml(Some("  max_request_bytes: 1048576")));
+
+        let config = load(file.path()).expect("un `limits` explícito debe cargar");
+
+        assert_eq!(config.limits.max_request_bytes, 1_048_576);
+    }
+
+    /// Scenario: `max_request_bytes: 0` es error de configuración.
+    #[test]
+    fn zero_max_request_bytes_is_rejected() {
+        let file = write_temp(&config_yaml(Some("  max_request_bytes: 0")));
+
+        let err = load(file.path()).expect_err("un límite de 0 debe rechazarse");
+        let message = err.to_string();
+
+        assert!(
+            message.contains("limits.max_request_bytes"),
+            "el mensaje debe nombrar la clave: {message}"
+        );
     }
 }
