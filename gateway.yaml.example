@@ -214,3 +214,43 @@ route:
 #   # Bytes máximos del cuerpo de /v1/chat/completions.
 #   # Default: 33554432 (32 MiB). `0` es error al arrancar.
 #   max_request_bytes: 33554432
+
+# Watchdog de presupuesto diario (opcional). Ausente → desactivado. Acumula el
+# coste de las peticiones atendidas por proveedor remoto (`openrouter`,
+# `cheaperinference`; la inferencia local no gasta) y reacciona al superar el
+# umbral diario. El acumulador se reinicia a medianoche hora local y el estado
+# se expone en /metrics (`gateway_budget_spent_usd` y
+# `gateway_budget_remaining_usd`). Ver docs/budget-watchdog.md.
+# budget:
+#   # Umbral de gasto diario en USD (> 0). Su presencia activa el watchdog.
+#   daily_usd: 5.0
+#   # Reacción al superar el umbral: `log` (default), `notify` o `degrade`.
+#   # El WARN coalescido del journal se emite siempre; `notify` añade una
+#   # notificación de escritorio por cruce del umbral y `degrade` responde
+#   # además HTTP 429 a las peticiones que enruten a proveedor remoto (las
+#   # locales se siguen atendiendo).
+#   on_exceed: log
+#   # Snapshot `{date, spent_usd}` atómico en el directorio de estado para
+#   # sobrevivir reinicios a mitad de día (se recupera si la fecha sigue siendo
+#   # hoy). Default true.
+#   persist: true
+
+# Notificaciones de escritorio y eventos notificables (opcional). Ausente →
+# canal activo y todos los eventos activos. Mecanismo: binario `notify-send`
+# (libnotify) en background; sin sesión D-Bus degradan a log sin error y nunca
+# añaden latencia a la petición que las origina. Ver docs/budget-watchdog.md.
+# notificaciones:
+#   # `false` no instala el canal: silencia todos los eventos (el watchdog
+#   # sigue avisando por el journal). Default true.
+#   desktop: true
+#   # Qué eventos se notifican; cada clave ausente es `true`.
+#   eventos:
+#     # Arranque y parada ordenada del gateway.
+#     lifecycle: true
+#     # Cambio del modelo que atiende una ruta entre peticiones con éxito.
+#     model_change: true
+#     # Cambio del proveedor que atiende una ruta.
+#     provider_change: true
+#     # Cambio de tier (`openrouter_free` ↔ resto) en una ruta.
+#     tier_change: true
+

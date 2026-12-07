@@ -720,3 +720,21 @@ async fn upstream_error_status_in_streaming_marks_outcome() {
         "contador de peticiones en streaming upstream_error:\n{body}"
     );
 }
+
+/// Scenario «config ausente» del change `add-budget-watchdog`: sin bloque
+/// `budget` el watchdog está desactivado y `/metrics` no emite ninguna serie
+/// de presupuesto.
+#[tokio::test]
+async fn without_budget_block_metrics_have_no_budget_series() {
+    let gateway = spawn_gateway("sin-budget", &[("http://localhost:11434/v1", "m")]).await;
+
+    let (_, _, body) = get_metrics(&gateway).await;
+    assert!(
+        series_value(&body, &["gateway_budget_spent_usd"]).is_none(),
+        "sin budget no debe existir la serie de gasto:\n{body}"
+    );
+    assert!(
+        series_value(&body, &["gateway_budget_remaining_usd"]).is_none(),
+        "sin budget no debe existir la serie de restante:\n{body}"
+    );
+}
