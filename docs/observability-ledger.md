@@ -107,12 +107,20 @@ de bytes.
 | `streaming` | bool | `true` si la petición era SSE |
 | `attempts` | u32 | intentos consumidos |
 | `failover` | bool | `attempts > 1` |
-| `outcome` | string | `success` o `all_failed` |
+| `outcome` | string | `success`, `upstream_error` o `all_failed` |
+| `upstream_status` | u16? | código HTTP del backend que atendió la petición; `null` si se agotó la cadena |
 | `finish_reason` | string? | del upstream (`stop`, `tool_calls`, …) |
 | `latency_ms` | u64 | latencia total |
 | `tokens_in` / `tokens_out` | u64? | del `usage` del upstream |
 | `pin` / `pout` | f64? | precios del modelo **en el momento de la petición** |
 | `cost_usd` | f64? | `tokens_in·pin + tokens_out·pout`, en USD |
+
+`outcome` distingue tres desenlaces: `success` (el backend devolvió `2xx`),
+`upstream_error` (el backend devolvió un status **no `2xx` y no reintentable**,
+como un `400`/`404`/`422`, que el gateway reenvía tal cual al cliente sin
+reintentar) y `all_failed` (se agotó la cadena de backends sin respuesta). El
+campo `upstream_status` lleva el código HTTP del backend que atendió la
+petición y queda `null` en `all_failed`.
 
 **Requisito de `usage`**: los tokens y el coste solo se registran si el
 upstream devuelve `usage` (el gateway inyecta `stream_options.include_usage`

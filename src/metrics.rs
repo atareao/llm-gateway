@@ -32,10 +32,10 @@ const BUCKETS: [f64; 11] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.
 /// Nombre del `Meter` (scope de instrumentación).
 const SCOPE_NAME: &str = "llm-gateway";
 
-const OUTCOMES: [Outcome; 2] = [Outcome::Success, Outcome::AllFailed];
+const OUTCOMES: [Outcome; 3] = [Outcome::Success, Outcome::UpstreamError, Outcome::AllFailed];
 const GLOBAL_OUTCOMES: [GlobalOutcome; 2] =
     [GlobalOutcome::InvalidRequest, GlobalOutcome::ModelNotFound];
-const ATTEMPT_RESULTS: [AttemptResult; 7] = [
+const ATTEMPT_RESULTS: [AttemptResult; 8] = [
     AttemptResult::Success,
     AttemptResult::RetryableStatus,
     AttemptResult::TransportError,
@@ -43,12 +43,14 @@ const ATTEMPT_RESULTS: [AttemptResult; 7] = [
     AttemptResult::MissingApiKey,
     AttemptResult::BodyError,
     AttemptResult::NoToolCall,
+    AttemptResult::UpstreamError,
 ];
 
 /// Resultado final de una petición a `/v1/chat/completions`.
 #[derive(Clone, Copy, Debug)]
 pub enum Outcome {
     Success,
+    UpstreamError,
     AllFailed,
 }
 
@@ -57,6 +59,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Success => "success",
+            Self::UpstreamError => "upstream_error",
             Self::AllFailed => "all_failed",
         }
     }
@@ -64,7 +67,8 @@ impl Outcome {
     fn index(self) -> usize {
         match self {
             Self::Success => 0,
-            Self::AllFailed => 1,
+            Self::UpstreamError => 1,
+            Self::AllFailed => 2,
         }
     }
 }
@@ -104,6 +108,8 @@ pub enum AttemptResult {
     BodyError,
     /// Respuesta `2xx` sin `tool_calls` cuando la petición los exigía.
     NoToolCall,
+    /// Respuesta no reintentable del backend (p. ej. `4xx` distinto de `429`).
+    UpstreamError,
 }
 
 impl AttemptResult {
@@ -117,6 +123,7 @@ impl AttemptResult {
             Self::MissingApiKey => "missing_api_key",
             Self::BodyError => "body_error",
             Self::NoToolCall => "no_tool_call",
+            Self::UpstreamError => "upstream_error",
         }
     }
 
@@ -129,6 +136,7 @@ impl AttemptResult {
             Self::MissingApiKey => 4,
             Self::BodyError => 5,
             Self::NoToolCall => 6,
+            Self::UpstreamError => 7,
         }
     }
 }
@@ -136,7 +144,7 @@ impl AttemptResult {
 /// Atributos pre-registrados de un backend.
 struct BackendMetrics {
     /// `[result]` → atributos `route`, `backend`, `result`.
-    attempts: [Vec<KeyValue>; 7],
+    attempts: [Vec<KeyValue>; 8],
     /// Atributos `route`, `backend`.
     duration: Vec<KeyValue>,
     /// El backend declara un bloque `warmup`.
@@ -148,7 +156,7 @@ struct BackendMetrics {
 /// Atributos pre-registrados de una ruta.
 struct RouteMetrics {
     /// `[streaming][outcome]` → atributos `route`, `streaming`, `outcome`.
-    requests: [[Vec<KeyValue>; 2]; 2],
+    requests: [[Vec<KeyValue>; 3]; 2],
     /// Atributos `route`.
     failover: Vec<KeyValue>,
     /// `[streaming]` → atributos `route`, `streaming`.
@@ -946,8 +954,8 @@ mod tests {
             .collect();
         assert_eq!(
             lines.len(),
-            4,
-            "deben emitirse las 4 combinaciones:\n{text}"
+            6,
+            "deben emitirse las 6 combinaciones:\n{text}"
         );
         assert!(
             lines.iter().all(|line| value(line) == "0"),
@@ -1705,6 +1713,33 @@ mod tests {
         assert!(
             !text.contains("request_id="),
             "ninguna serie debe etiquetar request_id:\n{text}"
+        );
+    }
+
+    #[test]
+    fn upstream_error_outcome_label_and_index() {
+        assert_eq!(Outcome::UpstreamError.label(), "upstream_error");
+        assert_eq!(Outcome::Success.index(), 0);
+        assert_eq!(Outcome::UpstreamError.index(), 1);
+        assert_eq!(Outcome::AllFailed.index(), 2);
+    }
+
+    #[test]
+    fn upstream_error_attempt_result_label_and_index() {
+        assert_eq!(AttemptResult::UpstreamError.label(), "upstream_error");
+        assert_eq!(AttemptResult::Success.index(), 0);
+        assert_eq!(AttemptResult::UpstreamError.index(), 7);
+    }
+
+    #[test]
+    fn upstream_error_outcome_is_rendered() {
+        let route = "upstream-error-render";
+        let metrics = Metrics::new(&config(route, false));
+        metrics.record_request(0, false, Outcome::UpstreamError, Duration::from_millis(12));
+        let text = metrics.render();
+        assert!(
+            text.contains(r#"outcome="upstream_error""#),
+            "falta la serie upstream_error:\n{text}"
         );
     }
 }
