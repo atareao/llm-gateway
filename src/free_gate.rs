@@ -113,6 +113,10 @@ pub mod reasons {
     pub const UNKNOWN_PRICE: &str = "unknown_price";
     /// Contexto insuficiente para la petición estimada.
     pub const REQUEST_CONTEXT: &str = "request_context";
+    /// La petición exige `tool_choice` estricto y el modelo no declara
+    /// `tool_use`: requisito de la propia petición, no de la config (que ya
+    /// contaría como `capabilities`).
+    pub const REQUEST_TOOL_USE: &str = "request_tool_use";
     /// Modelo en la blacklist persistente.
     pub const PERSISTENT_BLACKLIST: &str = "persistent_blacklist";
 }
@@ -175,10 +179,12 @@ pub fn is_unstable_id(id: &str) -> bool {
 
 /// Estimación conservadora de tokens de la petición a partir del cuerpo JSON.
 ///
-/// Cuenta `chars / 4` por cada contenido de texto de los mensajes (heurística
-/// habitual para inglés/código). `None` cuando el cuerpo no trae mensajes con
-/// contenido textual: sin estimación no se excluye a nadie por contexto de
-/// petición.
+/// Cuenta `chars / 4` por cada contenido de texto de los mensajes más la
+/// serialización JSON del bloque `tools`: las definiciones de herramientas
+/// viajan completas en cada petición y consumen contexto, y es justo con
+/// herramientas cuando más importa no subestimar. Heurística habitual para
+/// inglés/código. `None` cuando el cuerpo no trae mensajes con contenido
+/// textual: sin estimación no se excluye a nadie por contexto de petición.
 pub fn estimate_request_tokens(body: &Value) -> Option<u64> {
     let messages = body.get("messages")?.as_array()?;
     let mut chars: u64 = 0;
@@ -201,6 +207,13 @@ pub fn estimate_request_tokens(body: &Value) -> Option<u64> {
             }
             _ => {}
         }
+    }
+    // Bloque `tools`: misma heurística `chars / 4` sobre su serialización
+    // JSON compacta. Un bloque ausente o no serializable no suma.
+    if let Some(tools) = body.get("tools")
+        && let Ok(text) = serde_json::to_string(tools)
+    {
+        chars += text.chars().count() as u64;
     }
     (any_text && chars > 0).then_some(chars / 4)
 }
@@ -597,6 +610,34 @@ mod tests {
             None,
             "mensajes sin contenido textual no aportan estimación"
         );
+    }
+
+    /// La estimación suma la serialización del bloque `tools` (chars/4): las
+    /// definiciones de herramientas consumen contexto y subestimarlas
+    /// excluiría de menos justo cuando más importa.
+    #[test]
+    fn estimate_request_tokens_counts_tools_block() {
+        let tools = json!([{"type": "function", "function": {
+            "name": "hora", "description": "hora actual",
+            "parameters": {"type": "object", "properties": {}}}}]);
+        let tool_chars = serde_json::to_string(&tools)
+            .expect("serializar tools")
+            .chars()
+            .count() as u64;
+        let body = json!({
+            "model": "r",
+            "messages": [{"role": "user", "content": "abcd"}],
+            "tools": tools
+        });
+        assert_eq!(estimate_request_tokens(&body), Some(1 + tool_chars / 4));
+
+        // Control: la misma petición sin `tools` estima menos.
+        let mut without_tools = body.clone();
+        without_tools
+            .as_object_mut()
+            .expect("objeto")
+            .remove("tools");
+        assert_eq!(estimate_request_tokens(&without_tools), Some(1));
     }
 
     /// Salud fingida para los tests de preferencia.

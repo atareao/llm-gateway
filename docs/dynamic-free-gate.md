@@ -71,8 +71,13 @@ contabiliza en `llm_gateway_candidate_exclusions_total{reason}`:
   inestables). Motivo `unstable`.
 - **Precio conocido obligatorio**: un precio desconocido excluye al candidato
   (`unknown_price`). Antes se degradaba a `∞` para intentarlo el último; ya no.
+- **Tool-use exigido por la petición**: si la petición declara `tools` con
+  `tool_choice` estricto, un modelo que no declare `tool_use` se excluye en la
+  expansión de CheaperInference (`request_tool_use`; requisito de la propia
+  petición, no de la config).
 - **Contexto de la petición**: con `estimate_request_tokens` (suma `chars / 4`
-  del contenido textual de `messages`; `None` sin texto ⇒ nadie se excluye por
+  del contenido textual de `messages` más la serialización JSON del bloque
+  `tools`; `None` sin texto ⇒ nadie se excluye por
   este motivo), un candidato cuyo `context_length` declarado sea menor que la
   estimación se excluye para esa petición (`request_context`).
 
@@ -145,9 +150,16 @@ cede ante el pago del mismo grupo.
 ### Blacklist persistente global
 
 - **Marca**: en no-stream, una respuesta `2xx` sin `tool_calls` cuando la
-  petición los exigía (y el candidato es dinámico; los estáticos no se marcan)
-  añade `(proveedor, modelo)` con motivo `no_tool_call` e instante epoch. Re-
-  marcar actualiza motivo e instante sin duplicar.
+  petición los exigía añade `(proveedor, modelo)` con motivo `no_tool_call` e
+  instante epoch, **siempre que el candidato declarara `tool_use` en el
+  catálogo de su proveedor** (OpenRouter: `tools`+`tool_choice` en
+  `supported_parameters`; CheaperInference: `tool-use` en su lista de
+  features; se resuelve contra el snapshot de catálogo en runtime). Un modelo
+  que nunca prometió `tool_use` (p. ej. con `capabilities: [text]`) responde
+  texto legítimamente: se descarta el intento y se prueba el siguiente, pero
+  no se marca. Sin entrada de catálogo demostrable tampoco se marca
+  (conservador: la marca no tiene caducidad). Los estáticos nunca se marcan.
+  Re-marcar actualiza motivo e instante sin duplicar.
 - **Fichero**: `persistent-model-blacklist.json` en el directorio de estado
   (`GATEWAY_STATE_DIR` si está definida; si no `$XDG_STATE_HOME/llm-gateway`;
   si no `~/.local/state/llm-gateway`). Se crea con la primera marca; escritura
@@ -293,9 +305,10 @@ persistencia.
 - **Un salto por petición, ruta y proveedor**: `free_quota_skip` se evalúa por
   backend pero la métrica solo cuenta una vez por proveedor afectado.
 - **Estimación de tokens `chars / 4`**: heurística habitual para inglés/código;
-  solo contenido textual de `messages` (cadenas y partes `type: "text"`), sin
-  contar imágenes ni herramientas. Sin estimación no se excluye a nadie por
-  contexto de petición.
+  contenido textual de `messages` (cadenas y partes `type: "text"`) más la
+  serialización JSON del bloque `tools` (las definiciones de herramientas
+  consumen contexto); sin contar imágenes. Sin estimación no se excluye a
+  nadie por contexto de petición.
 - **Pago conserva su orden de expansión**: reordenación estable por primera
   aparición del grupo canónico; el failover entre grupos de pago no cambia.
 

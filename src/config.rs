@@ -511,6 +511,9 @@ pub struct Discovery {
     #[serde(default = "default_blacklist_cooldown_ms")]
     pub blacklist_cooldown_ms: u64,
     /// Contexto mínimo (en tokens) exigido a los modelos elegibles.
+    ///
+    /// Knob legacy: se ignora si el backend declara `discovery.eligibility`
+    /// (el mínimo efectivo es entonces `discovery.eligibility.min_context`).
     pub min_context: Option<u32>,
     /// Reclasificaciones manuales por perfil (opcional).
     #[serde(default)]
@@ -785,6 +788,18 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                                     )
                                 },
                             )?;
+                            // Knob legacy: con override de elegibilidad el
+                            // mínimo efectivo es el del override
+                            // (`resolve_criteria`) y `discovery.min_context`
+                            // se ignora. Aviso en la carga para que la mezcla
+                            // de mecanismos no pase inadvertida.
+                            if discovery.min_context.is_some() {
+                                tracing::warn!(
+                                    route = %route.name,
+                                    backend = %backend.label(),
+                                    "discovery.eligibility presente: el knob legacy discovery.min_context se ignora (usa discovery.eligibility.min_context)"
+                                );
+                            }
                         }
                     }
 

@@ -874,6 +874,59 @@ async fn no_tool_call_marks_persistent_blacklist_and_stops_retries() {
     );
 }
 
+/// Catálogo OpenRouter free con un modelo que NO declara herramientas: con
+/// `capabilities: [text]` en la config es elegible aunque la petición exija
+/// `tool_choice`, y en runtime responderá texto (nunca prometió `tool_calls`).
+fn or_free_text_only_catalog() -> Value {
+    json!({"data": [
+        {"id": "dyn/solo-texto:free", "name": "T", "context_length": 200000,
+         "supported_parameters": ["temperature"],
+         "pricing": {"prompt": "0", "completion": "0"}}
+    ]})
+}
+
+/// Scenario «sin declaración no hay marca»: con `capabilities: [text]`, un
+/// modelo que nunca declaró `tool_use` recibe una petición con
+/// `tool_choice: required`, responde texto y se descarta el intento — pero NO
+/// entra en la blacklist persistente. La spec solo marca a quien **declaró**
+/// la capacidad y falló en runtime: sin declaración no hay promesa rota.
+#[tokio::test]
+async fn undeclared_tool_use_is_not_persistently_blacklisted() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let blacklist = temp.path().join(BLACKLIST_FILE);
+    let (or_base, or_mock) = spawn_or(or_free_text_only_catalog()).await;
+    or_mock.set("dyn/solo-texto:free", OrChat::ok());
+    let yaml = format!(
+        "free_gate:\n  eligibility:\n    capabilities: [text]\nroute:\n  - name: free-gate-texto\n    backend:\n{}",
+        or_free_backend()
+    );
+    let gateway = spawn_gateway_with_blacklist(&yaml, &or_base, None, blacklist.clone()).await;
+
+    // Primera petición exigiendo tool_call: el modelo responde texto (2xx sin
+    // `tool_calls`) y no queda nadie más: la petición no puede atenderse.
+    let response = chat_requiring_tool(&gateway, "free-gate-texto").await;
+    assert!(
+        !response.status().is_success(),
+        "sin tool_calls la petición no puede atenderse"
+    );
+    assert_eq!(or_mock.count("dyn/solo-texto:free"), 1);
+
+    // Sin marca persistente: una segunda petición con tools vuelve a
+    // consultar al modelo y el fichero del tempdir no contiene la entrada.
+    let response = chat_requiring_tool(&gateway, "free-gate-texto").await;
+    assert!(!response.status().is_success());
+    assert_eq!(
+        or_mock.count("dyn/solo-texto:free"),
+        2,
+        "sin declaración de tool_use no hay marca persistente: el modelo se reintenta"
+    );
+    let file = std::fs::read_to_string(&blacklist).unwrap_or_default();
+    assert!(
+        !file.contains("dyn/solo-texto:free"),
+        "el modelo nunca declaró tool_use y no debe estar en la blacklist:\n{file}"
+    );
+}
+
 /// Scenario «reinicio»: la entrada marcada por la primera instancia sobrevive
 /// al reinicio sobre el mismo tempdir — la segunda instancia excluye el modelo
 /// sin consultarlo.

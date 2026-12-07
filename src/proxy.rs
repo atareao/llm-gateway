@@ -586,9 +586,9 @@ async fn expand_backends(
     request_tokens: Option<u64>,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    // El salto del tier free por el gate se cuenta una sola vez por petición y
-    // ruta, aunque haya varios backends free.
-    let mut free_skipped: Option<&'static str> = None;
+    // El salto del tier free por el gate se cuenta una vez por petición, ruta
+    // y proveedor, aunque haya varios backends free del mismo proveedor.
+    let mut free_skipped: HashSet<&'static str> = HashSet::new();
     for (slot, backend) in route.backend.iter().enumerate() {
         match backend.kind {
             BackendKind::CheaperInference => {
@@ -606,7 +606,7 @@ async fn expand_backends(
             }
             BackendKind::OpenrouterFree | BackendKind::OpenrouterPaid => {
                 if state.discovery.free_quota_skip(route_idx, slot) {
-                    free_skipped = Some(crate::providers::provider_name(backend.kind));
+                    free_skipped.insert(crate::providers::provider_name(backend.kind));
                 }
                 let cooldown = state.discovery.cooldown(route_idx, slot);
                 let provider = crate::providers::provider_name(backend.kind);
@@ -633,7 +633,11 @@ async fn expand_backends(
             }
         }
     }
-    if let Some(provider) = free_skipped {
+    // Orden determinista (alfabético) para métricas y logs: el conjunto no
+    // garantiza orden de iteración.
+    let mut skipped: Vec<&'static str> = free_skipped.into_iter().collect();
+    skipped.sort_unstable();
+    for provider in skipped {
         record_free_quota_skip(&state.metrics, route_idx, &route.name, provider);
     }
 
@@ -659,6 +663,56 @@ fn retain_persistent_eligible(
             .record_candidate_exclusion(crate::free_gate::reasons::PERSISTENT_BLACKLIST, excluded);
     }
     eligible
+}
+
+/// ¿Declara el modelo del candidato la capacidad `tool_use` en el catálogo
+/// actual de su proveedor?
+///
+/// Resuelve la declaración **en runtime** contra el catálogo (change
+/// `add-dynamic-free-gate`): OpenRouter contra el snapshot de su `/v1/models`,
+/// CheaperInference contra su catálogo normalizado cacheado. La declaración es
+/// la puerta de la marca en la blacklist persistente: el escenario de la spec
+/// es «un modelo que declara cumplirla pero falla en runtime», y un modelo que
+/// nunca prometió `tool_use` (p. ej. con `capabilities: [text]`) responde
+/// texto legítimamente. Sin entrada en el catálogo (catálogo no disponible,
+/// modelo retirado) o siendo un backend estático (sin catálogo que consultar)
+/// no hay promesa demostrable y se devuelve `false` — conservador: la
+/// blacklist persistente no tiene caducidad y un falso positivo banea para
+/// siempre.
+async fn candidate_declares_tool_use(state: &AppState, candidate: &Candidate) -> bool {
+    if candidate.provider == crate::providers::provider_name(BackendKind::Static) {
+        // El modelo de un backend estático está fijado en la config y la
+        // blacklist no lo filtraría de nada.
+        return false;
+    }
+    if candidate.provider == crate::providers::provider_name(BackendKind::CheaperInference) {
+        // La `base_url` del candidato es la base de la API (host + `/v1`);
+        // los catálogos de CI se indexan por host.
+        let Some(models) = state
+            .ci_catalogs
+            .peek(crate::providers::cheaperinference::catalog_key(
+                &candidate.base_url,
+            ))
+            .await
+        else {
+            return false;
+        };
+        return models
+            .iter()
+            .find(|model| model.id == candidate.model)
+            .is_some_and(|model| model.tool_use);
+    }
+    // OpenRouter (free y pago): snapshot del catálogo del backend.
+    let Some(cache) = state.discovery.catalog(&candidate.base_url) else {
+        return false;
+    };
+    let Some(catalog) = cache.cached() else {
+        return false;
+    };
+    catalog
+        .iter()
+        .find(|model| model.id == candidate.model)
+        .is_some_and(|model| crate::free_gate::CandidateFeatures::from_openrouter(model).tool_use)
 }
 
 /// Registra el salto del tier free por agotamiento de cuota (change
@@ -755,14 +809,15 @@ async fn expand_cheaperinference(
     let criteria =
         crate::discovery::resolve_criteria(&state.config.free_gate, backend.discovery.as_ref());
     // La cadena de filtros contabiliza cada exclusión con su motivo (change
-    // `add-dynamic-free-gate`): tool-use exigido por la petición
-    // (`capabilities`), criterios de elegibilidad y precio desconocido.
+    // `add-dynamic-free-gate`): tool-use exigido por la propia petición
+    // (`request_tool_use`, distinto del `capabilities` de la config),
+    // criterios de elegibilidad y precio desconocido.
     let mut ids: Vec<String> = Vec::with_capacity(models.len());
     for model in models.iter() {
         if requires_tool_call && !model.tool_use {
             state
                 .metrics
-                .record_candidate_exclusion(crate::free_gate::reasons::CAPABILITIES, 1);
+                .record_candidate_exclusion(crate::free_gate::reasons::REQUEST_TOOL_USE, 1);
             continue;
         }
         let features = crate::free_gate::CandidateFeatures::from_ci(model);
@@ -1448,18 +1503,25 @@ async fn route_with_failover(
                             && !response_has_tool_call(&body_bytes)
                         {
                             // Capacidad exigida e incumplida en runtime (change
-                            // `add-dynamic-free-gate`): el modelo entra en la
-                            // blacklist persistente global con clave
-                            // proveedor+modelo. Solo candidatos dinámicos: el
-                            // modelo de un backend estático está fijado en la
-                            // config y la blacklist no lo filtraría de nada.
-                            if candidate.provider
-                                != crate::providers::provider_name(BackendKind::Static)
-                            {
+                            // `add-dynamic-free-gate`). La marca en la blacklist
+                            // persistente global (clave proveedor+modelo) exige
+                            // que el candidato **declarara** la capacidad en el
+                            // catálogo: sin declaración no hay promesa rota y no
+                            // se marca (sin caducidad ni recuperación
+                            // automática, un falso positivo banea para siempre).
+                            // Solo candidatos dinámicos: el modelo de un backend
+                            // estático está fijado en la config y la blacklist
+                            // no lo filtraría de nada.
+                            if candidate_declares_tool_use(state, candidate).await {
                                 state.persistent_blacklist.mark(
                                     candidate.provider,
                                     &candidate.model,
                                     AttemptResult::NoToolCall.label(),
+                                );
+                            } else {
+                                tracing::debug!(
+                                    backend = %candidate_id,
+                                    "respuesta sin tool_calls de un modelo que no declara tool_use: descartado el intento sin marca persistente"
                                 );
                             }
                             state.metrics.record_attempt(

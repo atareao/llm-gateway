@@ -32,6 +32,14 @@ pub(crate) fn api_base(base_url: &str) -> String {
     format!("{}/v1", base_url.trim_end_matches('/'))
 }
 
+/// Clave de caché (`host` sin `/v1`) a partir de una base de API del
+/// proveedor: inversa de [`api_base`], para consultar el catálogo cacheado
+/// desde un candidato (cuya `base_url` es la base de la API).
+#[must_use]
+pub(crate) fn catalog_key(api_base_url: &str) -> &str {
+    api_base_url.strip_suffix("/v1").unwrap_or(api_base_url)
+}
+
 /// Parsea el cuerpo de `GET /v1/models` de CheaperInference a entradas
 /// normalizadas. Los modelos con `type != "text"` (embedding, image, rerank,
 /// …) se descartan; los precios se toman de los campos **efectivos**.
@@ -256,6 +264,17 @@ impl Catalogs {
                 }
             }
         }
+    }
+
+    /// Instantánea (fresca o vencida) del catálogo cacheado de `base_url`,
+    /// **sin refrescar**: lectura para comprobaciones puntuales fuera del hot
+    /// path (p. ej. la declaración de capacidades antes de una marca en la
+    /// blacklist persistente). `base_url` es el host de la API (sin prefijo),
+    /// la misma clave de [`Catalogs::ensure`].
+    pub async fn peek(&self, base_url: &str) -> Option<Arc<Vec<ProviderModel>>> {
+        let handles = self.handles.lock().await;
+        let handle = handles.get(base_url)?;
+        handle.cached()
     }
 
     /// Handle por `base_url`; el TTL efectivo es el del primer backend que lo
