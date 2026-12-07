@@ -82,6 +82,10 @@ pub fn provider_model(entry: &ModelEntry) -> ProviderModel {
         is_free: prompt == 0.0 && completion == 0.0,
         input_price_per_m: TOKENS_PER_MILLION * prompt,
         output_price_per_m: TOKENS_PER_MILLION * completion,
+        // OpenRouter no publica etiquetas de capacidades por modelo: las
+        // features finas (`structured_output`, `implicit_caching`) se derivan
+        // de `supported_parameters` en `free_gate::CandidateFeatures`.
+        features: Vec::new(),
     }
 }
 

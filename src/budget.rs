@@ -497,6 +497,7 @@ mod tests {
             observability: None,
             limits: Limits::default(),
             model_aliases: None,
+            free_gate: crate::config::FreeGate::default(),
             budget: Some(Budget {
                 daily_usd: daily,
                 on_exceed: OnExceed::Log,

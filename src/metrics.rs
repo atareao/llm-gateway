@@ -171,8 +171,12 @@ struct RouteMetrics {
     failover: Vec<KeyValue>,
     /// `[streaming]` → atributos `route`, `streaming`.
     duration: [Vec<KeyValue>; 2],
-    /// Atributos `route` del contador de saltos del tier free.
-    free_quota_skips: Vec<KeyValue>,
+    /// `[proveedor]` → atributos `route`, `provider` del contador de saltos
+    /// del tier free (change `add-dynamic-free-gate`: etiquetado por
+    /// proveedor).
+    free_quota_skips: Vec<Vec<KeyValue>>,
+    /// Proveedores free de la ruta, paralelo a [`RouteMetrics::free_quota_skips`].
+    free_quota_skip_providers: Vec<&'static str>,
     backends: Vec<BackendMetrics>,
 }
 
@@ -205,8 +209,18 @@ pub struct Metrics {
     /// valor, de modo que sin observación no se emite ninguna serie.
     free_quota_remaining: Gauge<u64>,
     /// Peticiones que saltaron el tier free por el gate de cuota abierto (por
-    /// `route`).
+    /// `route` y `provider`).
     free_quota_skips: Counter<u64>,
+    /// Exclusiones de candidatos por criterio, con etiqueta `reason` (change
+    /// `add-dynamic-free-gate`).
+    ///
+    /// **No** se pre-registra: la serie solo aparece con la primera exclusión,
+    /// igual que el resto del ledger; el vocabulario de motivos vive en
+    /// [`crate::free_gate::reasons`].
+    candidate_exclusions: Counter<u64>,
+    /// Tamaño actual de la blacklist persistente en disco (change
+    /// `add-dynamic-free-gate`).
+    persistent_blacklist: Gauge<u64>,
     /// Tokens procesados por petición atendida (por `route`, `model` y
     /// `type=prompt|completion`).
     ///
@@ -258,6 +272,9 @@ pub struct Metrics {
     /// por proceso: la serie OTel del gauge es global, de modo que dos
     /// instancias compartirían la serie pero no este atómico.
     blacklist_size: AtomicUsize,
+    /// Último tamaño de blacklist **persistente** publicado en su gauge; mismo
+    /// patrón de caché que [`Metrics::blacklist_size`].
+    persistent_blacklist_size: AtomicUsize,
     /// Actualizaciones del tamaño de blacklist que reescribieron el gauge.
     ///
     /// No cuenta el `record(0)` del pre-registro de [`Metrics::new`], solo las
@@ -444,7 +461,19 @@ impl Metrics {
             .build();
         let free_quota_skips = meter
             .u64_counter("llm_gateway_free_quota_skips")
-            .with_description("Peticiones que saltaron el tier free por el gate de cuota abierto.")
+            .with_description(
+                "Peticiones que saltaron el tier free por el gate de cuota abierto, por ruta y proveedor.",
+            )
+            .build();
+        let candidate_exclusions = meter
+            .u64_counter("llm_gateway_candidate_exclusions")
+            .with_description(
+                "Candidatos excluidos por criterio de elegibilidad, por motivo (reason).",
+            )
+            .build();
+        let persistent_blacklist = meter
+            .u64_gauge("llm_gateway_persistent_blacklist")
+            .with_description("Número de modelos en la blacklist persistente en disco.")
             .build();
         let tokens = meter
             .u64_counter("llm_gateway_tokens")
@@ -517,7 +546,26 @@ impl Metrics {
                 let failover = vec![KeyValue::new("route", route.name.clone())];
                 let duration =
                     std::array::from_fn(|streaming| duration_attrs(&route.name, streaming == 1));
-                let free_quota_skips = vec![KeyValue::new("route", route.name.clone())];
+                // Saltos del tier free etiquetados por proveedor (change
+                // `add-dynamic-free-gate`): un par de series por proveedor free
+                // declarado en la ruta.
+                let mut free_quota_skip_providers: Vec<&'static str> = route
+                    .backend
+                    .iter()
+                    .filter(|backend| backend.is_free_tier())
+                    .map(|backend| crate::providers::provider_name(backend.kind))
+                    .collect();
+                free_quota_skip_providers.sort_unstable();
+                free_quota_skip_providers.dedup();
+                let free_quota_skips = free_quota_skip_providers
+                    .iter()
+                    .map(|provider| {
+                        vec![
+                            KeyValue::new("route", route.name.clone()),
+                            KeyValue::new("provider", (*provider).to_owned()),
+                        ]
+                    })
+                    .collect();
                 let backends = route
                     .backend
                     .iter()
@@ -563,6 +611,7 @@ impl Metrics {
                     failover,
                     duration,
                     free_quota_skips,
+                    free_quota_skip_providers,
                     backends,
                 }
             })
@@ -574,7 +623,9 @@ impl Metrics {
                 requests.add(0, attrs);
             }
             failover.add(0, &route.failover);
-            free_quota_skips.add(0, &route.free_quota_skips);
+            for attrs in &route.free_quota_skips {
+                free_quota_skips.add(0, attrs);
+            }
             for backend in &route.backends {
                 for attrs in &backend.attempts {
                     backend_attempts.add(0, attrs);
@@ -616,12 +667,17 @@ impl Metrics {
             let already_locked = HOLDS_BLACKLIST_GAUGE_LOCK.with(std::cell::Cell::get);
             if already_locked {
                 discovery_blacklist.record(0, &[]);
+                persistent_blacklist.record(0, &[]);
             } else if let Ok(_guard) = BLACKLIST_GAUGE_LOCK.try_lock() {
                 discovery_blacklist.record(0, &[]);
+                persistent_blacklist.record(0, &[]);
             }
         }
         #[cfg(not(test))]
-        discovery_blacklist.record(0, &[]);
+        {
+            discovery_blacklist.record(0, &[]);
+            persistent_blacklist.record(0, &[]);
+        }
 
         // Pre-registro de los gauges de presupuesto: con el watchdog activo
         // ambas series existen desde el primer scrape. El patrón `try_lock` es
@@ -659,6 +715,8 @@ impl Metrics {
             discovery_blacklist,
             free_quota_remaining,
             free_quota_skips,
+            candidate_exclusions,
+            persistent_blacklist,
             tokens,
             cost,
             model_selection,
@@ -668,6 +726,7 @@ impl Metrics {
             budget_remaining,
             budget_daily,
             blacklist_size: AtomicUsize::new(0),
+            persistent_blacklist_size: AtomicUsize::new(0),
             #[cfg(test)]
             blacklist_size_updates: AtomicUsize::new(0),
         }
@@ -787,11 +846,45 @@ impl Metrics {
             .record(remaining, &discovery_attrs(base_url));
     }
 
-    /// Registra que la ruta `route` saltó el tier free por el gate abierto.
-    pub fn record_free_quota_skip(&self, route: usize) {
-        if let Some(route) = self.routes.get(route) {
-            self.free_quota_skips.add(1, &route.free_quota_skips);
+    /// Registra que la ruta `route` saltó el tier free de `provider` por el
+    /// gate abierto (change `add-dynamic-free-gate`).
+    ///
+    /// Solo incrementa la serie del proveedor; un proveedor sin backends free
+    /// en la ruta no tiene serie y no la crea (nunca hay saltos que atribuirle).
+    pub fn record_free_quota_skip(&self, route: usize, provider: &str) {
+        if let Some(route) = self.routes.get(route)
+            && let Some(index) = route
+                .free_quota_skip_providers
+                .iter()
+                .position(|candidate| *candidate == provider)
+        {
+            self.free_quota_skips.add(1, &route.free_quota_skips[index]);
         }
+    }
+
+    /// Registra `count` exclusiones de candidatos con el motivo `reason`
+    /// (change `add-dynamic-free-gate`).
+    ///
+    /// El vocabulario de motivos es el de [`crate::free_gate::reasons`]; la
+    /// serie no está pre-registrada y aparece con la primera exclusión.
+    pub fn record_candidate_exclusion(&self, reason: &str, count: u64) {
+        self.candidate_exclusions
+            .add(count, &[KeyValue::new("reason", reason.to_owned())]);
+    }
+
+    /// Fija el tamaño actual de la blacklist persistente en disco.
+    ///
+    /// Solo escribe el gauge si el tamaño difiere del último publicado, igual
+    /// que [`Metrics::set_blacklist_size`]. El patrón `swap` + `record`
+    /// requiere llamadas serializadas: [`crate::persistent_blacklist`] las hace
+    /// bajo su lock de escritura (y [`PersistentBlacklist::open`] antes de
+    /// compartir la instancia).
+    pub(crate) fn set_persistent_blacklist_size(&self, size: usize) {
+        let previous = self.persistent_blacklist_size.swap(size, Ordering::Relaxed);
+        if previous == size {
+            return;
+        }
+        self.persistent_blacklist.record(size as u64, &[]);
     }
 
     // --- Ledger de observabilidad (#39, Grupo 5): métricas -------------------
@@ -1013,6 +1106,7 @@ mod tests {
             model_aliases: None,
             budget: None,
             notificaciones: None,
+            free_gate: crate::config::FreeGate::default(),
             route: vec![Route {
                 name: route_name.to_owned(),
                 backend: vec![Backend {
@@ -1310,6 +1404,7 @@ mod tests {
             model_aliases: None,
             budget: None,
             notificaciones: None,
+            free_gate: crate::config::FreeGate::default(),
             route: vec![Route {
                 name: "discovery-metrics".to_owned(),
                 backend: vec![Backend {
@@ -1328,6 +1423,7 @@ mod tests {
                         quota_poll_interval_ms: 60_000,
                         allow: Vec::new(),
                         reselect_interval_ms: 14_400_000,
+                        eligibility: None,
                         min_price_delta: 0.20,
                         rotation: false,
                     }),
@@ -1340,10 +1436,12 @@ mod tests {
     }
 
     /// Config con un backend dinámico y una ruta propia, para aislar las series
-    /// de cuota del resto de tests (el registro Prometheus es global).
-    fn quota_metrics_config(base_url: &str) -> GatewayConfig {
+    /// de cuota del resto de tests (el registro Prometheus es global): el
+    /// nombre de ruta debe ser único por test, porque la serie de saltos lleva
+    /// etiquetas `route`+`provider` y se acumula en el registro compartido.
+    fn quota_metrics_config(base_url: &str, route_name: &str) -> GatewayConfig {
         let mut config = dynamic_config(base_url);
-        config.route[0].name = "free-quota-metrics".to_owned();
+        config.route[0].name = route_name.to_owned();
         config
     }
 
@@ -1462,10 +1560,10 @@ mod tests {
     fn free_quota_gauge_and_skips_counter_are_recorded() {
         let _guard = BlacklistGaugeGuard::lock();
         let base = "http://free-quota-metrics.invalid/v1";
-        let metrics = Metrics::new(&quota_metrics_config(base));
+        let metrics = Metrics::new(&quota_metrics_config(base, "free-quota-gauge"));
 
         metrics.record_free_quota_remaining(base, 250);
-        metrics.record_free_quota_skip(0);
+        metrics.record_free_quota_skip(0, "openrouter");
 
         let text = metrics.render();
 
@@ -1476,10 +1574,93 @@ mod tests {
         let skips = line_for(
             &text,
             "llm_gateway_free_quota_skips_total",
-            "free-quota-metrics",
+            "free-quota-gauge",
         )
         .expect("serie del contador de saltos");
         assert_eq!(value(skips), "1", "contador de saltos:\n{text}");
+        assert!(
+            skips.contains(r#"provider="openrouter""#),
+            "el contador de saltos debe llevar etiqueta provider:\n{skips}"
+        );
+    }
+
+    /// Scenario «exclusión por criterio»: el contador de exclusiones separa
+    /// series por `reason` y no se emite hasta la primera exclusión.
+    #[test]
+    fn candidate_exclusions_counter_is_recorded_by_reason() {
+        let metrics = Metrics::new(&config("exclusiones-criterio", false));
+
+        metrics.record_candidate_exclusion(crate::free_gate::reasons::MIN_CONTEXT, 2);
+        metrics.record_candidate_exclusion(crate::free_gate::reasons::PERSISTENT_BLACKLIST, 1);
+
+        let text = metrics.render();
+        let min_context = text
+            .lines()
+            .find(|line| {
+                line.starts_with("llm_gateway_candidate_exclusions_total")
+                    && line.contains(r#"reason="min_context""#)
+            })
+            .expect("serie de exclusiones min_context");
+        assert_eq!(value(min_context), "2", "exclusiones min_context:\n{text}");
+
+        let persistent = text
+            .lines()
+            .find(|line| {
+                line.starts_with("llm_gateway_candidate_exclusions_total")
+                    && line.contains(r#"reason="persistent_blacklist""#)
+            })
+            .expect("serie de exclusiones persistent_blacklist");
+        assert_eq!(value(persistent), "1", "exclusiones blacklist:\n{text}");
+    }
+
+    /// El gauge del tamaño de la blacklist persistente publica el último
+    /// tamaño fijado.
+    #[test]
+    fn persistent_blacklist_gauge_is_recorded() {
+        let _guard = BlacklistGaugeGuard::lock();
+        let metrics = Metrics::new(&config("gauge-persistente", false));
+
+        metrics.set_persistent_blacklist_size(3);
+        metrics.set_persistent_blacklist_size(1);
+
+        let text = metrics.render();
+        let gauge = text
+            .lines()
+            .find(|line| line.starts_with("llm_gateway_persistent_blacklist"))
+            .expect("serie del gauge de blacklist persistente");
+        assert_eq!(value(gauge), "1", "último tamaño publicado:\n{text}");
+    }
+
+    /// Scenario «métrica de saltos por proveedor»: solo se incrementa la serie
+    /// del proveedor saltado; un proveedor sin series no crea nada.
+    #[test]
+    fn free_quota_skip_counter_is_labeled_by_provider() {
+        let metrics = Metrics::new(&quota_metrics_config(
+            "http://salto-proveedor.invalid/v1",
+            "free-quota-salto",
+        ));
+
+        metrics.record_free_quota_skip(0, "openrouter");
+        metrics.record_free_quota_skip(0, "otro-proveedor");
+
+        let text = metrics.render();
+        // Filtra por la ruta del test: otras series `provider="openrouter"`
+        // (otros tests, rutas e2e) conviven en el registro global.
+        let openrouter = line_for(
+            &text,
+            "llm_gateway_free_quota_skips_total",
+            "free-quota-salto",
+        )
+        .expect("serie del contador para openrouter");
+        assert_eq!(value(openrouter), "1", "salto de openrouter:\n{text}");
+        assert!(
+            openrouter.contains(r#"provider="openrouter""#),
+            "el contador de saltos debe llevar etiqueta provider:\n{openrouter}"
+        );
+        assert!(
+            !text.contains(r#"provider="otro-proveedor""#),
+            "un proveedor sin backends free no crea serie:\n{text}"
+        );
     }
 
     // --- Grupo 5 (#39): métricas del ledger ----------------------------------

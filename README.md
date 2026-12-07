@@ -60,7 +60,7 @@ route:
 Cada petición trae un `model` **lógico** (nombre de ruta). El gateway lo sustituye por el `model` real del backend elegido y reenvía el resto del cuerpo verbatim. Los backends de una ruta se prueban **en orden** (primario primero).
 
 - **Failover antes del primer byte**: si un backend falla por conexión, timeout, `429` o `5xx`, se salta al siguiente. Un `4xx` distinto de `429` se devuelve tal cual, sin reintentar. Si todos fallan → `502` estilo OpenAI.
-- **Arbitraje de precio (proveedores dinámicos)**: los candidatos dinámicos (`openrouter_paid`, `cheaperinference`…) equivalentes entre proveedores (misma identidad canónica, con soporte de `model_aliases`) se agrupan y se sirve primero el más barato (gratuitos primero, desempate por orden de config); los estáticos no participan. Detalle en [`docs/cheaperinference-provider.md`](docs/cheaperinference-provider.md).
+- **Arbitraje de precio (proveedores dinámicos)**: los candidatos dinámicos (`openrouter_paid`, `cheaperinference`…) equivalentes entre proveedores (misma identidad canónica, con soporte de `model_aliases`) se agrupan y se sirve primero el más barato (gratuitos primero —en el orden de `free_gate.free_priority` si está declarada, consumiendo todo el free de cada proveedor antes de saltar a pago—, desempate por orden de config); los estáticos no participan. Detalle en [`docs/cheaperinference-provider.md`](docs/cheaperinference-provider.md) y [`docs/dynamic-free-gate.md`](docs/dynamic-free-gate.md).
 - **Failover post-respuesta (tools)**: en **no-stream**, si la petición exige una llamada a herramienta (`tool_choice: "required"`, `"any"` o una función concreta) y la respuesta **`2xx` no trae `tool_calls`**, se salta al siguiente backend. Con `tool_choice` `"auto"`, `"none"` o ausente **no aplica**; tampoco en `stream: true`. Si se agota la cadena → `502` con `error.code` `"no_tool_call"`. Detalle en [`docs/toolcall-failover.md`](docs/toolcall-failover.md).
 - **Timeout (no-stream)**: se aplica **siempre** un timeout total. Prioridad: `timeout_ms` del backend si está definido; en caso contrario, el default **120 s** (`DEFAULT_REQUEST_TIMEOUT`). Así una respuesta no-stream colgada nunca deja la petición abierta indefinidamente.
 - **Timeout (streaming)**: el `timeout_ms` (o el default de **primer byte**, 5 s) solo limita el arranque. Una vez llegan las cabeceras, el cuerpo SSE fluye sin deadline, para no abortar respuestas largas.
@@ -107,6 +107,9 @@ loopback por defecto.
 | `llm_gateway_backend_duration_seconds` | histogram | `route`, `backend`, `provider` |
 | `llm_gateway_backend_warm` | gauge | `route`, `backend` |
 | `llm_gateway_warmup_total` | counter | `route`, `backend`, `provider`, `result` |
+| `llm_gateway_free_quota_skips_total` | counter | `route`, `provider` |
+| `llm_gateway_candidate_exclusions_total` | counter | `reason` |
+| `llm_gateway_persistent_blacklist` | gauge | — |
 | `gateway_budget_spent_usd` | gauge | — (solo con bloque `budget`) |
 | `gateway_budget_remaining_usd` | gauge | — (solo con bloque `budget`) |
 | `llm_gateway_errors_total` | counter | `kind` (`invalid_request`, `model_not_found`) |
@@ -125,6 +128,17 @@ cuanto el upstream entrega las cabeceras.
 
 La cardinalidad está acotada por la configuración: solo se etiqueta con rutas y
 backends del YAML, nunca con el `model` que pide el cliente.
+
+El **gate free dinámico** añade tres series: `llm_gateway_free_quota_skips_total{route, provider}`
+cuenta las peticiones que saltaron el tier free de un proveedor por cuota diaria
+agotada (las series existen a 0 para cada proveedor free declarado en la ruta);
+`llm_gateway_candidate_exclusions_total{reason}` contabiliza los candidatos
+excluidos por criterio de elegibilidad (`reason` vale `capabilities`,
+`min_context`, `unstable`, `unknown_price`, `request_context` o
+`persistent_blacklist`, y la serie aparece con la primera exclusión); y
+`llm_gateway_persistent_blacklist` es el número de modelos en la blacklist
+persistente en disco (sin caducidad; limpieza manual + reinicio). Detalle:
+[`docs/dynamic-free-gate.md`](docs/dynamic-free-gate.md).
 
 ```bash
 curl -s localhost:8080/metrics | grep llm_gateway_failover_total

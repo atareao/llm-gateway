@@ -65,7 +65,7 @@ const CHAT_SSE_NO_USAGE: &str = concat!(
 const CATALOG_JSON: &str = r#"{
     "data": [{
         "id": "acme/flash-a",
-        "context_length": 8000,
+        "context_length": 200000,
         "pricing": {"prompt": "0.000002", "completion": "0.000008"},
         "supported_parameters": ["tools", "tool_choice"]
     }]
