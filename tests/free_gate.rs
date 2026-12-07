@@ -19,10 +19,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use llm_gateway_rs::config::GatewayConfig;
+use llm_gateway_rs::persistent_blacklist::{BLACKLIST_FILE, Entry};
 use llm_gateway_rs::proxy::{AppState, router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -71,6 +72,16 @@ impl OrChat {
             status: StatusCode::TOO_MANY_REQUESTS,
             body: json!({"error": {"message": "quota",
                 "metadata": {"limit_source": "openrouter_free_tier_daily"}}}),
+        }
+    }
+
+    /// `200` con una llamada a herramienta: cumple `tool_choice: required`.
+    fn with_tool_calls() -> Self {
+        Self {
+            status: StatusCode::OK,
+            body: json!({"choices": [{"message": {"role": "assistant", "content": "",
+                "tool_calls": [{"id": "call-1", "type": "function",
+                    "function": {"name": "ping", "arguments": "{}"}}]}}]}),
         }
     }
 }
@@ -231,6 +242,29 @@ async fn spawn(app: Router) -> String {
 /// Levanta el gateway con la `yaml` dada (sustituyendo `{or_base}`, `{ci_base}`
 /// y las claves).
 async fn spawn_gateway(yaml: &str, or_base: &str, ci_base: Option<&str>) -> String {
+    spawn_gateway_inner(yaml, or_base, ci_base, None).await
+}
+
+/// Como [`spawn_gateway`], pero fija la ruta del fichero de blacklist
+/// persistente vía [`AppState::build`]: los tests de persistencia aíslan su
+/// estado en disco en un tempdir propio (el registro de métricas y el estado
+/// son globales al proceso).
+async fn spawn_gateway_with_blacklist(
+    yaml: &str,
+    or_base: &str,
+    ci_base: Option<&str>,
+    blacklist: std::path::PathBuf,
+) -> String {
+    spawn_gateway_inner(yaml, or_base, ci_base, Some(blacklist)).await
+}
+
+/// Construye el `AppState` desde `yaml` y lo sirve en un puerto efímero.
+async fn spawn_gateway_inner(
+    yaml: &str,
+    or_base: &str,
+    ci_base: Option<&str>,
+    blacklist: Option<std::path::PathBuf>,
+) -> String {
     ensure_test_api_keys();
     let mut yaml = yaml
         .replace("{or_base}", or_base)
@@ -240,7 +274,7 @@ async fn spawn_gateway(yaml: &str, or_base: &str, ci_base: Option<&str>) -> Stri
         yaml = yaml.replace("{ci_base}", ci_base);
     }
     let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
-    let state = AppState::new(config).expect("construir AppState");
+    let state = AppState::build(config, blacklist).expect("construir AppState");
     spawn(router(state)).await
 }
 
@@ -707,4 +741,223 @@ async fn paid_serves_after_all_free_exhausted() {
         "el pago es el último recurso: {}",
         backend_header(&response)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Blacklist persistente (change `add-dynamic-free-gate`)
+// ---------------------------------------------------------------------------
+
+/// POST exigiendo llamada a herramienta (`tools` + `tool_choice: required`).
+async fn chat_requiring_tool(gateway: &str, model: &str) -> reqwest::Response {
+    chat_with_body(
+        gateway,
+        json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "¿qué hora es?"}],
+            "tools": [{"type": "function", "function": {
+                "name": "hora", "description": "hora actual",
+                "parameters": {"type": "object", "properties": {}}}}],
+            "tool_choice": "required"
+        }),
+    )
+    .await
+}
+
+/// Catálogo OpenRouter free con dos modelos que declaran herramientas: el
+/// primero (por id) responderá sin `tool_calls` en runtime y el segundo sí.
+fn or_free_liar_catalog() -> Value {
+    json!({"data": [
+        {"id": "dyn/aa-mentira:free", "name": "A", "context_length": 200000,
+         "supported_parameters": ["tools", "tool_choice"],
+         "pricing": {"prompt": "0", "completion": "0"}},
+        {"id": "dyn/bb-honesto:free", "name": "B", "context_length": 200000,
+         "supported_parameters": ["tools", "tool_choice"],
+         "pricing": {"prompt": "0", "completion": "0"}}
+    ]})
+}
+
+/// Valor numérico de una línea de serie Prometheus (`nombre{labels} valor`).
+fn metric_value(line: &str) -> u64 {
+    line.rsplit(' ')
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Espera (sondeando hasta 3 s) a que la serie cuyo nombre empieza por `name`
+/// y contiene `contains` alcance `min`.
+///
+/// Las series de blacklist son globales al proceso: el registro es compartido
+/// y los arranques de otras instancias reescriben el gauge a 0, así que basta
+/// con UNA muestra que alcance `min` (*latch*). Los contadores son acumulativos
+/// y crecen, de modo que `min` es un `>=` sobre todo el proceso de tests.
+async fn wait_metric_min(gateway: &str, name: &str, contains: &str, min: u64) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = get_metrics(gateway).await;
+        if let Some(line) = text
+            .lines()
+            .find(|line| line.starts_with(name) && line.contains(contains))
+            && metric_value(line) >= min
+        {
+            return line.to_owned();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("la serie {name} no alcanzó {min} en 3s:\n{text}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Scenario «marca por capacidad incumplida»: con `tool_choice: required`, el
+/// free que responde `200` sin `tool_calls` entra en la blacklist persistente
+/// (gauge, contador de exclusiones y fichero en tempdir) y deja de consultarse;
+/// el honesto atiende.
+#[tokio::test]
+async fn no_tool_call_marks_persistent_blacklist_and_stops_retries() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let blacklist = temp.path().join(BLACKLIST_FILE);
+    let (or_base, or_mock) = spawn_or(or_free_liar_catalog()).await;
+    or_mock.set("dyn/aa-mentira:free", OrChat::ok());
+    or_mock.set("dyn/bb-honesto:free", OrChat::with_tool_calls());
+    let yaml = format!(
+        "route:\n  - name: free-gate-marca\n    backend:\n{}",
+        or_free_backend()
+    );
+    let gateway = spawn_gateway_with_blacklist(&yaml, &or_base, None, blacklist.clone()).await;
+
+    let response = chat_requiring_tool(&gateway, "free-gate-marca").await;
+    assert_eq!(response.status(), StatusCode::OK, "el honesto atiende");
+    assert!(
+        backend_header(&response).contains("dyn/bb-honesto:free"),
+        "el mentiroso no puede atender con tool_choice required: {}",
+        backend_header(&response)
+    );
+    assert_eq!(
+        or_mock.count("dyn/aa-mentira:free"),
+        1,
+        "se intentó el mentiroso exactamente una vez"
+    );
+    assert_eq!(
+        or_mock.count("dyn/bb-honesto:free"),
+        1,
+        "el honesto atendió"
+    );
+
+    // Segunda petición (sin tools): el marcado ni se consulta.
+    let response = chat(&gateway, "free-gate-marca").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        or_mock.count("dyn/aa-mentira:free"),
+        1,
+        "el modelo en blacklist persistente deja de consultarse"
+    );
+    assert_eq!(or_mock.count("dyn/bb-honesto:free"), 2);
+
+    // Métricas del change: gauge de tamaño y exclusiones razonadas.
+    wait_metric_min(&gateway, "llm_gateway_persistent_blacklist", "", 1).await;
+    wait_metric_min(
+        &gateway,
+        "llm_gateway_candidate_exclusions_total",
+        r#"reason="persistent_blacklist""#,
+        1,
+    )
+    .await;
+
+    // El fichero del tempdir queda con la entrada razonada.
+    let file = std::fs::read_to_string(&blacklist).expect("leer blacklist persistente");
+    assert!(
+        file.contains(r#""provider":"openrouter""#)
+            && file.contains(r#""model":"dyn/aa-mentira:free""#)
+            && file.contains(r#""reason":"no_tool_call""#),
+        "entrada de la marca en el fichero:\n{file}"
+    );
+}
+
+/// Scenario «reinicio»: la entrada marcada por la primera instancia sobrevive
+/// al reinicio sobre el mismo tempdir — la segunda instancia excluye el modelo
+/// sin consultarlo.
+#[tokio::test]
+async fn persistent_blacklist_survives_restart() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let blacklist = temp.path().join(BLACKLIST_FILE);
+    let (or_base, or_mock) = spawn_or(or_free_liar_catalog()).await;
+    or_mock.set("dyn/aa-mentira:free", OrChat::ok());
+    or_mock.set("dyn/bb-honesto:free", OrChat::with_tool_calls());
+    let yaml = format!(
+        "route:\n  - name: free-gate-reinicio\n    backend:\n{}",
+        or_free_backend()
+    );
+
+    // Instancia 1: marca por capacidad incumplida.
+    let first = spawn_gateway_with_blacklist(&yaml, &or_base, None, blacklist.clone()).await;
+    let response = chat_requiring_tool(&first, "free-gate-reinicio").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(or_mock.count("dyn/aa-mentira:free"), 1);
+    let file = std::fs::read_to_string(&blacklist).expect("leer blacklist persistente");
+    assert!(
+        file.contains(r#""model":"dyn/aa-mentira:free""#),
+        "la marca quedó en disco:\n{file}"
+    );
+
+    // Instancia 2 sobre el mismo fichero: excluye al marcado sin llamarlo.
+    let second = spawn_gateway_with_blacklist(&yaml, &or_base, None, blacklist).await;
+    let response = chat(&second, "free-gate-reinicio").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        backend_header(&response).contains("dyn/bb-honesto:free"),
+        "el honesto atiende tras el reinicio: {}",
+        backend_header(&response)
+    );
+    assert_eq!(
+        or_mock.count("dyn/aa-mentira:free"),
+        1,
+        "la segunda instancia no consulta el modelo cargado de la blacklist"
+    );
+    assert_eq!(or_mock.count("dyn/bb-honesto:free"), 2);
+}
+
+/// Scenario «fichero pre-sembrado»: una entrada cargada del disco excluye al
+/// modelo de CI desde el arranque, sin consultarlo, y contabiliza la exclusión.
+#[tokio::test]
+async fn preseeded_blacklist_excludes_ci_model() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let blacklist = temp.path().join(BLACKLIST_FILE);
+    let seeded = vec![Entry {
+        provider: "cheaperinference".to_owned(),
+        model: "dyn/ci-mentiroso".to_owned(),
+        reason: "no_tool_call".to_owned(),
+        marked_at_ms: 1_700_000_000_000,
+    }];
+    std::fs::write(
+        &blacklist,
+        serde_json::to_vec(&seeded).expect("serializar semilla"),
+    )
+    .expect("sembrar fichero de blacklist");
+
+    let (ci_base, ci_mock) = spawn_ci(ci_free_catalog("dyn/ci-mentiroso", 200_000)).await;
+    let (or_base, _or_mock) = spawn_or(or_free_catalog("dyn/or-libre:free", 200_000, &[])).await;
+    let yaml = format!(
+        "route:\n  - name: free-gate-semilla\n    backend:\n{}{}",
+        or_free_backend(),
+        ci_backend()
+    );
+    let gateway = spawn_gateway_with_blacklist(&yaml, &or_base, Some(&ci_base), blacklist).await;
+
+    let response = chat(&gateway, "free-gate-semilla").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        ci_mock.count("dyn/ci-mentiroso"),
+        0,
+        "el modelo sembrado en la blacklist no se consulta"
+    );
+    // La carga inicial ya publica el gauge con el tamaño cargado.
+    wait_metric_min(&gateway, "llm_gateway_persistent_blacklist", "", 1).await;
+    wait_metric_min(
+        &gateway,
+        "llm_gateway_candidate_exclusions_total",
+        r#"reason="persistent_blacklist""#,
+        1,
+    )
+    .await;
 }
