@@ -456,4 +456,75 @@ async fn request_event_emitted_when_all_backends_fail() {
         !event.contains("cost_usd=0"),
         "sin respuesta no hay coste que registrar (nunca 0): {event}"
     );
+    assert!(
+        !event.contains("upstream_status="),
+        "sin respuesta el upstream_status no se registra (null): {event}"
+    );
+}
+
+/// Mock del upstream de pago que responde el status indicado en
+/// `/v1/chat/completions` (catálogo normal en `/v1/models`), para simular un
+/// error de upstream no reintentable que el gateway pasa tal cual al cliente.
+async fn spawn_status_mock(status: axum::http::StatusCode) -> String {
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                Json(json!(
+                    serde_json::from_str::<Value>(CATALOG_JSON).expect("catálogo")
+                ))
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(move || async move {
+                (
+                    status,
+                    Json(json!({"error": {"message": "tool_choice no soportado"}})),
+                )
+                    .into_response()
+            }),
+        );
+    spawn(app).await
+}
+
+/// Escenario «Error de upstream emite `outcome` y `upstream_status`»: un
+/// backend que responde `400` se pasa tal cual al cliente y el evento
+/// `gateway_requests` lo registra como `upstream_error` con el status.
+#[tokio::test]
+async fn request_event_records_upstream_error_with_status() {
+    ensure_api_key();
+    let mock = spawn_status_mock(axum::http::StatusCode::BAD_REQUEST).await;
+    let gateway = spawn_gateway(&paid_config(&mock)).await;
+    let (captured, _guard) = capture_ledger_logs();
+
+    let response = post_chat(&gateway, "req-ledger-upstream-error", false).await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let event = find_request_event(&captured, "req-ledger-upstream-error");
+    assert!(event.contains("outcome=upstream_error"), "{event}");
+    assert!(event.contains("upstream_status=400"), "{event}");
+    assert!(
+        !event.contains("outcome=success"),
+        "un error de upstream no es success: {event}"
+    );
+}
+
+/// Escenario «Error de upstream en streaming»: el evento se emite al agotarse
+/// el stream con `outcome=upstream_error` y `upstream_status=400`.
+#[tokio::test]
+async fn request_event_records_upstream_error_in_streaming() {
+    ensure_api_key();
+    let mock = spawn_status_mock(axum::http::StatusCode::BAD_REQUEST).await;
+    let gateway = spawn_gateway(&paid_config(&mock)).await;
+    let (captured, _guard) = capture_ledger_logs();
+
+    let response = post_chat(&gateway, "req-ledger-upstream-error-stream", true).await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let _ = response.text().await.expect("cuerpo del error");
+
+    let event = find_request_event(&captured, "req-ledger-upstream-error-stream");
+    assert!(event.contains("streaming=true"), "{event}");
+    assert!(event.contains("outcome=upstream_error"), "{event}");
+    assert!(event.contains("upstream_status=400"), "{event}");
 }
