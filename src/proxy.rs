@@ -139,6 +139,15 @@ pub struct AppState {
     /// Tabla de aliases `model_aliases` construida al arrancar (D2); `None`
     /// si la config no declara el bloque.
     pub aliases: Option<crate::providers::AliasTable>,
+    /// Watchdog de presupuesto diario; `None` sin bloque `budget` en la config.
+    pub budget: Option<Arc<crate::budget::BudgetWatchdog>>,
+    /// Ranura del notificador de escritorio: vacía hasta que el binario
+    /// instala el notificador real (`notify-send`); los tests inyectan dobles.
+    pub notifier: crate::notify::NotifierSlot,
+    /// Notificador de eventos (`notificaciones.eventos`): observa lo que se
+    /// atiende con éxito y notifica cambios de modelo/proveedor/tier sobre la
+    /// misma ranura [`AppState::notifier`].
+    pub event_notifier: Arc<crate::notify::EventNotifier>,
 }
 
 impl AppState {
@@ -173,6 +182,23 @@ impl AppState {
             }
         });
 
+        let notifier = crate::notify::NotifierSlot::default();
+        let budget = config.budget.as_ref().map(|budget| {
+            crate::budget::BudgetWatchdog::system(
+                budget.clone(),
+                notifier.clone(),
+                Arc::clone(&metrics),
+            )
+        });
+        // Toggles del bloque `notificaciones.eventos`; sin bloque, todos los
+        // eventos activos (`Notificaciones::default`).
+        let eventos = config
+            .notificaciones
+            .as_ref()
+            .map(|n| n.eventos.clone())
+            .unwrap_or_default();
+        let event_notifier = Arc::new(crate::notify::EventNotifier::new(notifier.clone(), eventos));
+
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -180,6 +206,9 @@ impl AppState {
             discovery,
             ci_catalogs: CiCatalogs::default(),
             aliases,
+            budget,
+            notifier,
+            event_notifier,
         })
     }
 }
@@ -336,6 +365,39 @@ async fn handle_chat_completions(
 
     span.record("route", tracing::field::display(&route.name));
     span.record("streaming", streaming);
+
+    // Watchdog de presupuesto (issue #80): con `on_exceed: degrade` y el
+    // umbral superado, las rutas cuyo primer backend es remoto responden 429
+    // sin contactar al proveedor; las que resuelven a inferencia local
+    // (`static` delante) siguen atendiendo. El reset a medianoche lo rearma.
+    if let Some(budget) = &state.budget
+        && budget.should_degrade()
+        && crate::budget::is_remote_first(route)
+    {
+        // Una sola lectura de cada valor: el log y la respuesta comparten el
+        // mismo snapshot del acumulador (evita locks duplicados).
+        let (spent, daily) = (budget.spent(), budget.daily_usd());
+        // `info`, no `warn`: el WARN coalescido de 60 s lo emite
+        // `react_if_over`; aquí sería uno por cada petición degradada.
+        tracing::info!(
+            request_id = %request_id,
+            route = %route.name,
+            spent_usd = spent,
+            daily_usd = daily,
+            "presupuesto diario agotado; degradando la ruta remota"
+        );
+        // El tráfico degradado también se cuenta: outcome propio en las
+        // métricas de ruta. Antes del early-return saltaba `record_request`
+        // y el 429 era invisible en `/metrics`.
+        state
+            .metrics
+            .record_request(route_idx, streaming, Outcome::Degraded, started.elapsed());
+        return with_request_id(
+            AppError::BudgetExceeded { spent, daily }.into_response(),
+            &request_id,
+        );
+    }
+
     let result = route_with_failover(&state, route_idx, route, &body, streaming, &request_id).await;
 
     let elapsed = started.elapsed();
@@ -1139,6 +1201,9 @@ async fn route_with_failover(
                             started,
                             metrics: Arc::clone(&state.metrics),
                             events: state.config.ledger_events_enabled(),
+                            budget: state.budget.clone(),
+                            notifier: Arc::clone(&state.event_notifier),
+                            free_tier: candidate.free_tier,
                         }),
                     ));
                 }
@@ -1252,6 +1317,24 @@ async fn route_with_failover(
                             ),
                         };
                         emit_request_event(&event, state.config.ledger_events_enabled());
+                        // Watchdog de presupuesto (issue #80): el coste del
+                        // evento alimentó el acumulador si la petición fue
+                        // remota con coste conocido (la local no gasta).
+                        if let Some(budget) = &state.budget {
+                            budget.accumulate_event(event.provider, event.cost_usd);
+                        }
+                        // Notificaciones de eventos (issue #80): solo la
+                        // atención con éxito alimenta el estado; el primer
+                        // avistamiento de la ruta fija la línea base sin
+                        // notificar.
+                        if status.is_success() {
+                            state.event_notifier.on_served(
+                                &route.name,
+                                event.model_id.as_deref().unwrap_or_default(),
+                                event.provider.unwrap_or_default(),
+                                candidate.free_tier,
+                            );
+                        }
                         // Métricas del ledger (#39, Grupo 5): los contadores de
                         // tokens y coste se alimentan de los mismos datos que
                         // el evento, solo con lo conocido.
@@ -2064,6 +2147,14 @@ struct RequestSink {
     /// `false` con `observability.events: false`: el evento `request` no se
     /// emite (las métricas del ledger sí se incrementan igualmente).
     events: bool,
+    /// Watchdog de presupuesto: acumula el coste al fin real del stream,
+    /// junto con la emisión del evento; `None` sin bloque `budget`.
+    budget: Option<Arc<crate::budget::BudgetWatchdog>>,
+    /// Notificador de eventos (`notificaciones.eventos`): registra la
+    /// atención con éxito al fin real del stream.
+    notifier: Arc<crate::notify::EventNotifier>,
+    /// `true` si el candidato que atendió salía del tier free.
+    free_tier: bool,
 }
 
 impl RequestSink {
@@ -2082,6 +2173,21 @@ impl RequestSink {
             self.event.pout,
         );
         emit_request_event(&self.event, self.events);
+        // Watchdog de presupuesto (issue #80): acumula junto con la emisión,
+        // solo si el proveedor es remoto y el coste es conocido.
+        if let Some(budget) = &self.budget {
+            budget.accumulate_event(self.event.provider, self.event.cost_usd);
+        }
+        // Notificaciones de eventos (issue #80): el outcome se fijó al
+        // enrutado; solo el éxito alimenta el estado del notificador.
+        if self.event.outcome == Outcome::Success.label() {
+            self.notifier.on_served(
+                &self.event.route,
+                self.event.model_id.as_deref().unwrap_or_default(),
+                self.event.provider.unwrap_or_default(),
+                self.free_tier,
+            );
+        }
         // Métricas del ledger (#39, Grupo 5): mismos datos que el evento.
         if let Some(model) = self.event.model_id.as_deref() {
             self.metrics.record_ledger_usage(
@@ -2221,6 +2327,15 @@ mod tests {
     use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
     use serde_json::json;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    /// Notificador de eventos sin canal instalado: las notificaciones se
+    /// descartan en silencio (los tests del sink no llegan al escritorio).
+    fn test_event_notifier() -> std::sync::Arc<crate::notify::EventNotifier> {
+        std::sync::Arc::new(crate::notify::EventNotifier::new(
+            crate::notify::NotifierSlot::default(),
+            crate::config::Eventos::default(),
+        ))
+    }
 
     /// Modelo elegible (free + tool-calling) para precargar un catálogo.
     fn eligible_model(id: &str, context_length: u32) -> ModelEntry {
@@ -3610,6 +3725,9 @@ route:
                 started: Instant::now(),
                 metrics: ledger_metrics(),
                 events: true,
+                budget: None,
+                notifier: test_event_notifier(),
+                free_tier: false,
             }),
         );
 
@@ -3787,6 +3905,9 @@ route:
             started: Instant::now(),
             metrics,
             events: true,
+            budget: None,
+            notifier: test_event_notifier(),
+            free_tier: false,
         }
     }
 
