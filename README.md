@@ -107,6 +107,8 @@ loopback por defecto.
 | `llm_gateway_backend_duration_seconds` | histogram | `route`, `backend`, `provider` |
 | `llm_gateway_backend_warm` | gauge | `route`, `backend` |
 | `llm_gateway_warmup_total` | counter | `route`, `backend`, `provider`, `result` |
+| `gateway_budget_spent_usd` | gauge | — (solo con bloque `budget`) |
+| `gateway_budget_remaining_usd` | gauge | — (solo con bloque `budget`) |
 | `llm_gateway_errors_total` | counter | `kind` (`invalid_request`, `model_not_found`) |
 
 `result` vale `success`, `upstream_error`, `retryable_status`,
@@ -173,6 +175,36 @@ Con trazas activas se instala el propagador W3C y el gateway propaga
 `traceparent` al backend. El token se envía como
 `Authorization: Basic <token>`. 📄 Detalles, verificación en OpenObserve,
 decisiones y limitaciones: [`docs/openobserve-otlp.md`](docs/openobserve-otlp.md).
+
+### Watchdog de presupuesto y notificaciones de escritorio (opcional)
+
+Con el bloque `budget` el gateway acumula el coste de las peticiones atendidas
+por proveedor remoto y lo expone en `gateway_budget_spent_usd` /
+`gateway_budget_remaining_usd`; al superar el umbral diario reacciona con un
+WARN coalescido en el journal y, según `on_exceed`, con una notificación de
+escritorio (`notify`) o HTTP 429 a las peticiones remotas (`degrade`).
+El bloque `notificaciones` controla el canal de escritorio (`notify-send`, en
+background, sin latencia ni error si no hay sesión D-Bus) y qué eventos se
+notifican: ciclo de vida, cambio de modelo, de proveedor y de tier free/pago
+por ruta, con ventana de coalescing de 60 s contra ráfagas.
+
+```yaml
+budget:
+  daily_usd: 5.0      # umbral diario en USD; su presencia activa el watchdog
+  on_exceed: log      # log (default) | notify | degrade
+  persist: true       # snapshot diario a disco; sobrevive reinicios
+
+notificaciones:
+  desktop: true       # false desactiva el canal (silencia todos los eventos)
+  eventos:
+    lifecycle: true
+    model_change: true
+    provider_change: true
+    tier_change: true
+```
+
+📄 Detalle (acumulación, snapshot, coalescing, decisiones y limitaciones):
+[`docs/budget-watchdog.md`](docs/budget-watchdog.md).
 
 ## ▶️ Uso
 
