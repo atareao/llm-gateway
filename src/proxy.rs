@@ -352,6 +352,32 @@ async fn handle_chat_completions(
 
     span.record("route", tracing::field::display(&route.name));
     span.record("streaming", streaming);
+
+    // Watchdog de presupuesto (issue #80): con `on_exceed: degrade` y el
+    // umbral superado, las rutas cuyo primer backend es remoto responden 429
+    // sin contactar al proveedor; las que resuelven a inferencia local
+    // (`static` delante) siguen atendiendo. El reset a medianoche lo rearma.
+    if let Some(budget) = &state.budget
+        && budget.should_degrade()
+        && crate::budget::is_remote_first(route)
+    {
+        tracing::warn!(
+            request_id = %request_id,
+            route = %route.name,
+            spent_usd = budget.spent(),
+            daily_usd = budget.daily_usd(),
+            "presupuesto diario agotado; degradando la ruta remota"
+        );
+        return with_request_id(
+            AppError::BudgetExceeded {
+                spent: budget.spent(),
+                daily: budget.daily_usd(),
+            }
+            .into_response(),
+            &request_id,
+        );
+    }
+
     let result = route_with_failover(&state, route_idx, route, &body, streaming, &request_id).await;
 
     let elapsed = started.elapsed();
@@ -1155,6 +1181,7 @@ async fn route_with_failover(
                             started,
                             metrics: Arc::clone(&state.metrics),
                             events: state.config.ledger_events_enabled(),
+                            budget: state.budget.clone(),
                         }),
                     ));
                 }
@@ -1268,6 +1295,12 @@ async fn route_with_failover(
                             ),
                         };
                         emit_request_event(&event, state.config.ledger_events_enabled());
+                        // Watchdog de presupuesto (issue #80): el coste del
+                        // evento alimentó el acumulador si la petición fue
+                        // remota con coste conocido (la local no gasta).
+                        if let Some(budget) = &state.budget {
+                            budget.accumulate_event(event.provider, event.cost_usd);
+                        }
                         // Métricas del ledger (#39, Grupo 5): los contadores de
                         // tokens y coste se alimentan de los mismos datos que
                         // el evento, solo con lo conocido.
@@ -2080,6 +2113,9 @@ struct RequestSink {
     /// `false` con `observability.events: false`: el evento `request` no se
     /// emite (las métricas del ledger sí se incrementan igualmente).
     events: bool,
+    /// Watchdog de presupuesto: acumula el coste al fin real del stream,
+    /// junto con la emisión del evento; `None` sin bloque `budget`.
+    budget: Option<Arc<crate::budget::BudgetWatchdog>>,
 }
 
 impl RequestSink {
@@ -2098,6 +2134,11 @@ impl RequestSink {
             self.event.pout,
         );
         emit_request_event(&self.event, self.events);
+        // Watchdog de presupuesto (issue #80): acumula junto con la emisión,
+        // solo si el proveedor es remoto y el coste es conocido.
+        if let Some(budget) = &self.budget {
+            budget.accumulate_event(self.event.provider, self.event.cost_usd);
+        }
         // Métricas del ledger (#39, Grupo 5): mismos datos que el evento.
         if let Some(model) = self.event.model_id.as_deref() {
             self.metrics.record_ledger_usage(
@@ -3626,6 +3667,7 @@ route:
                 started: Instant::now(),
                 metrics: ledger_metrics(),
                 events: true,
+                budget: None,
             }),
         );
 
@@ -3803,6 +3845,7 @@ route:
             started: Instant::now(),
             metrics,
             events: true,
+            budget: None,
         }
     }
 

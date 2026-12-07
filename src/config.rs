@@ -518,6 +518,18 @@ fn validate(config: &GatewayConfig) -> Result<()> {
         bail!("config: limits.max_request_bytes = 0; debe ser mayor que 0");
     }
 
+    // Watchdog de presupuesto (issue #80): el umbral debe ser finito y mayor
+    // que 0; `0` degradaría todo el tráfico remoto desde la primera petición
+    // y `inf` haría el aviso inalcanzable.
+    if let Some(budget) = &config.budget
+        && (budget.daily_usd <= 0.0 || !budget.daily_usd.is_finite())
+    {
+        bail!(
+            "config: budget.daily_usd = {}; debe ser un número finito mayor que 0",
+            budget.daily_usd
+        );
+    }
+
     // D2: un slug cualificado (`<proveedor>:<slug>`) solo puede declararse en
     // una entrada de `model_aliases`.
     if let Some(aliases) = &config.model_aliases {

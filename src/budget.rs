@@ -10,24 +10,23 @@
 //! escribe un snapshot `{date, spent_usd}` atómico en el directorio de estado
 //! que se recupera al arrancar si la fecha sigue siendo hoy.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
 
-use crate::config::{BackendKind, Budget, Route};
+use crate::config::{BackendKind, Budget, OnExceed, Route};
 use crate::metrics::Metrics;
 use crate::notify::NotifierSlot;
 use crate::providers::provider_name;
 
 /// Intervalo mínimo entre WARNs del journal con el umbral superado: el aviso
 /// es coalescido, no uno por petición.
-#[allow(dead_code)] // RED: se usa desde GREEN
 pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Nombre del fichero de snapshot dentro del directorio de estado.
-#[allow(dead_code)] // RED: se usa desde GREEN
 pub(crate) const SNAPSHOT_FILE: &str = "budget-snapshot.json";
 
 /// Fuente de tiempo del watchdog, inyectable para los tests.
@@ -53,7 +52,6 @@ impl Clock for SystemClock {
 }
 
 /// Estado mutable del acumulador diario.
-#[allow(dead_code)] // RED: `date`/`notified`/`last_warn` se leen desde GREEN
 struct BudgetState {
     /// Fecha local a la que pertenece `spent`; un cambio de fecha reinicia.
     date: Date,
@@ -72,32 +70,36 @@ struct BudgetState {
 /// se protege con un `Mutex` síncrono (nunca se espera dentro del lock).
 pub struct BudgetWatchdog {
     /// Configuración del bloque `budget`.
-    #[allow(dead_code)] // cableado en GREEN
     cfg: Budget,
     /// Ruta del snapshot `{date, spent_usd}`; `None` con `persist: false`.
-    #[allow(dead_code)] // cableado en GREEN
     snapshot: Option<PathBuf>,
     /// Fuente de tiempo inyectable.
-    #[allow(dead_code)] // RED: se lee desde GREEN (roll de fecha y coalescing)
     clock: Arc<dyn Clock>,
     /// Canal de notificaciones de escritorio (para `on_exceed: notify`).
-    #[allow(dead_code)] // cableado en GREEN
     notifier: NotifierSlot,
     /// Gauges `gateway_budget_spent_usd` / `gateway_budget_remaining_usd`.
-    #[allow(dead_code)] // cableado en GREEN
     metrics: Arc<Metrics>,
     /// Estado del acumulador protegido por `Mutex` (secciones sin `await`).
     state: Mutex<BudgetState>,
 }
 
 impl BudgetWatchdog {
-    /// Construye el watchdog con los derivados del sistema: reloj real y
-    /// snapshot en el directorio de estado si `persist` está activo.
+    /// Construye el watchdog con los derivados del sistema: reloj real y,
+    /// con `persist` activo, snapshot en el directorio de estado (ver
+    /// [`state_dir`]).
     pub fn system(cfg: Budget, notifier: NotifierSlot, metrics: Arc<Metrics>) -> Arc<Self> {
-        Self::build(cfg, None, Arc::new(SystemClock), notifier, metrics)
+        let snapshot = if cfg.persist {
+            state_dir().map(|dir| dir.join(SNAPSHOT_FILE))
+        } else {
+            None
+        };
+        Self::build(cfg, snapshot, Arc::new(SystemClock), notifier, metrics)
     }
 
     /// Construcción completa, con reloj y snapshot inyectables (tests).
+    ///
+    /// Si el snapshot existe y su fecha es hoy, el gasto acumulado se
+    /// recupera (restart a mitad de día); un snapshot de otro día se ignora.
     pub(crate) fn build(
         cfg: Budget,
         snapshot: Option<PathBuf>,
@@ -106,6 +108,24 @@ impl BudgetWatchdog {
         metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         let today = clock.today();
+        if let Some(path) = &snapshot
+            && let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(
+                dir = %parent.display(),
+                error = %err,
+                "no se pudo crear el directorio de estado del presupuesto; el snapshot no persistirá"
+            );
+        }
+        let recovered = snapshot
+            .as_deref()
+            .and_then(|path| load_snapshot(path, today));
+        if let Some(spent) = recovered {
+            // El gasto recuperado debe verse en los gauges desde el arranque,
+            // no solo tras la primera petición.
+            metrics.set_budget(spent);
+        }
         Arc::new(Self {
             cfg,
             snapshot,
@@ -114,7 +134,7 @@ impl BudgetWatchdog {
             metrics,
             state: Mutex::new(BudgetState {
                 date: today,
-                spent: 0.0,
+                spent: recovered.unwrap_or(0.0),
                 notified: false,
                 last_warn: None,
             }),
@@ -122,18 +142,53 @@ impl BudgetWatchdog {
     }
 
     /// Registra el coste de una petición atendida por proveedor remoto.
-    // RED: sin acumulación todavía; los tests la exigen (TDD).
+    ///
+    /// Secuencia: roll de fecha (medianoche local reinicia el acumulador) →
+    /// suma → gauges → snapshot (si `persist`) → reacción al cruce del
+    /// umbral (WARN coalescido, notificación de escritorio).
     pub fn accumulate(&self, cost: f64) {
-        let _ = cost;
+        let (date, spent) = {
+            let mut state = self.lock();
+            self.roll_if_new_day(&mut state);
+            state.spent += cost;
+            (state.date, state.spent)
+        };
+        self.metrics.set_budget(spent);
+        if let Some(path) = &self.snapshot {
+            persist_snapshot(path, date, spent);
+        }
+        self.react_if_over(spent, cost);
+    }
+
+    /// Acumula el coste del evento `request` si es contabilizable: proveedor
+    /// remoto con coste conocido (ver [`countable`]). Es el punto de enganche
+    /// único del proxy para la acumulación.
+    pub(crate) fn accumulate_event(&self, provider: Option<&str>, cost: Option<f64>) {
+        if countable(provider, cost)
+            && let Some(cost) = cost
+        {
+            self.accumulate(cost);
+        }
     }
 
     /// ¿Corresponde degradar (HTTP 429) ahora mismo?
     ///
-    /// Solo con `on_exceed: degrade`, y solo mientras el gasto del día
-    /// siga por encima del umbral (el reset diario lo levanta).
-    // RED: sin degradación todavía; los tests la exigen (TDD).
+    /// Solo con `on_exceed: degrade`, y solo mientras el gasto del día siga
+    /// por encima del umbral: el roll de medianoche lo levanta. El roll se
+    /// hace aquí también para que la primera petición tras medianoche vea el
+    /// acumulador ya reiniciado (y los gauges lo reflejen) aunque nadie haya
+    /// acumulado todavía.
     pub fn should_degrade(&self) -> bool {
-        false
+        if self.cfg.on_exceed != OnExceed::Degrade {
+            return false;
+        }
+        let spent = {
+            let mut state = self.lock();
+            self.roll_if_new_day(&mut state);
+            state.spent
+        };
+        self.metrics.set_budget(spent);
+        spent >= self.cfg.daily_usd
     }
 
     /// Gasto acumulado del día, en USD (sin resetear por cambio de fecha).
@@ -144,6 +199,63 @@ impl BudgetWatchdog {
     /// Umbral diario configurado, en USD.
     pub fn daily_usd(&self) -> f64 {
         self.cfg.daily_usd
+    }
+
+    /// Reinicia el acumulador si la fecha local ya no es la del estado.
+    fn roll_if_new_day(&self, state: &mut BudgetState) {
+        let today = self.clock.today();
+        if state.date == today {
+            return;
+        }
+        *state = BudgetState {
+            date: today,
+            spent: 0.0,
+            notified: false,
+            last_warn: None,
+        };
+    }
+
+    /// Reacción al umbral superado: WARN coalescido en el journal (siempre) y
+    /// notificación de escritorio en el cruce (solo `on_exceed: notify`).
+    ///
+    /// Se llama fuera del lock: la notificación nunca debe sostenerlo.
+    fn react_if_over(&self, spent: f64, last_cost: f64) {
+        if spent < self.cfg.daily_usd {
+            return;
+        }
+        let now = self.clock.now();
+        let (warn, notify) = {
+            let mut state = self.lock();
+            let warn = state.last_warn.is_none_or(|last| {
+                now.checked_duration_since(last)
+                    .is_some_and(|elapsed| elapsed >= WARN_INTERVAL)
+            });
+            if warn {
+                state.last_warn = Some(now);
+            }
+            let notify = self.cfg.on_exceed == OnExceed::Notify && !state.notified;
+            if notify {
+                state.notified = true;
+            }
+            (warn, notify)
+        };
+        if warn {
+            tracing::warn!(
+                spent_usd = spent,
+                daily_usd = self.cfg.daily_usd,
+                "presupuesto diario agotado: {spent:.4} USD de {:.4} USD en proveedores remotos; el reset a medianoche lo rearma",
+                self.cfg.daily_usd
+            );
+        }
+        if notify {
+            self.notifier.notify(
+                "llm-gateway",
+                &format!(
+                    "presupuesto diario agotado: {spent:.4} USD de {:.4} USD (última petición: +{last_cost:.4} USD)",
+                    self.cfg.daily_usd
+                ),
+            );
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, BudgetState> {
@@ -158,7 +270,6 @@ impl BudgetWatchdog {
 /// Solo cuentan los proveedores remotos y solo con coste conocido; la
 /// inferencia local (`static`) no gasta presupuesto y un coste desconocido
 /// nunca se inventa.
-#[allow(dead_code)] // RED: se usa desde GREEN en el enganche del proxy
 pub(crate) fn countable(provider: Option<&str>, cost: Option<f64>) -> bool {
     provider.is_some_and(|provider| provider != provider_name(BackendKind::Static))
         && cost.is_some()
@@ -175,6 +286,114 @@ pub fn is_remote_first(route: &Route) -> bool {
         .backend
         .first()
         .is_some_and(|backend| backend.kind != BackendKind::Static)
+}
+
+/// Directorio de estado del gateway: `GATEWAY_STATE_DIR` si está definida y
+/// no vacía; si no, `$XDG_STATE_HOME/llm-gateway`; si no,
+/// `~/.local/state/llm-gateway`.
+///
+/// `GATEWAY_STATE_DIR` apunta directamente al directorio del gateway (sin
+/// subdirectorio adicional); los defaults XDG añaden el subdirectorio
+/// `llm-gateway` para no mezclarse con el estado de otras aplicaciones.
+/// `None` solo si ni siquiera hay `HOME` (entornos sin usuario).
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("GATEWAY_STATE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("llm-gateway"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state/llm-gateway"))
+}
+
+/// Snapshot del acumulador diario, tal y como vive en disco:
+/// `{"date": "YYYY-MM-DD", "spent_usd": 12.34}`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Snapshot {
+    /// Fecha local a la que pertenece el gasto (`jiff` la serializa ISO-8601).
+    date: Date,
+    /// Gasto acumulado del día, en USD.
+    spent_usd: f64,
+}
+
+/// Lee el snapshot del disco si su fecha es `today`; si no (fichero ausente,
+/// de otro día, ilegible o con gasto inválido), `None` y se parte de 0.
+///
+/// Nunca es un error fatal: el snapshot es una optimización de reinicio, no
+/// una fuente de verdad crítica.
+fn load_snapshot(path: &Path, today: Date) -> Option<f64> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "no se pudo leer el snapshot de presupuesto; se parte de 0"
+            );
+            return None;
+        }
+    };
+    let snapshot: Snapshot = match serde_json::from_slice(&bytes) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "snapshot de presupuesto ilegible; se parte de 0"
+            );
+            return None;
+        }
+    };
+    if snapshot.date != today {
+        // Snapshot de otro día: cada día empieza en 0, sin aviso (es lo normal
+        // tras un reinicio en fecha distinta).
+        return None;
+    }
+    if !snapshot.spent_usd.is_finite() || snapshot.spent_usd < 0.0 {
+        tracing::warn!(
+            path = %path.display(),
+            spent_usd = snapshot.spent_usd,
+            "snapshot de presupuesto con gasto inválido; se parte de 0"
+        );
+        return None;
+    }
+    Some(snapshot.spent_usd)
+}
+
+/// Escribe el snapshot de forma atómica: fichero temporal + `rename`.
+///
+/// Un fallo (disco lleno, permisos, directorio de estado inexistente) se
+/// registra y se ignora: el watchdog sigue funcionando, solo perdería el
+/// acumulador en el próximo reinicio.
+fn persist_snapshot(path: &Path, date: Date, spent: f64) {
+    let bytes = match serde_json::to_vec(&Snapshot {
+        date,
+        spent_usd: spent,
+    }) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, "snapshot de presupuesto no serializable; se omite");
+            return;
+        }
+    };
+    // `budget-snapshot.json` → `budget-snapshot.json.tmp` en el mismo
+    // directorio: el `rename` es atómico en el mismo filesystem.
+    let tmp = path.with_extension("json.tmp");
+    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "no se pudo escribir el snapshot de presupuesto"
+        );
+    }
 }
 
 #[cfg(test)]

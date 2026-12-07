@@ -49,7 +49,10 @@ async fn spawn(app: Router) -> String {
 /// Mock del proveedor de pago con precios conocidos.
 async fn spawn_paid_mock() -> String {
     let app = Router::new()
-        .route("/models", get(|| async { Json(json!(CATALOG_JSON)) }))
+        .route(
+            "/models",
+            get(|| async { Json(serde_json::from_str::<Value>(CATALOG_JSON).expect("catálogo")) }),
+        )
         .route(
             "/chat/completions",
             post(|| async { Json(serde_json::from_str::<Value>(CHAT_JSON).expect("chat mock")) }),
