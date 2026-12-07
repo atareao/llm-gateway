@@ -1,4 +1,28 @@
 # Changelog
+## [0.9.0] - 2026-12-07
+
+### Bug Fixes
+
+- *(budget)* Hallazgos de auditoría (snapshot tmp, métricas de degrade, tier static)
+
+### Documentation
+
+- *(openspec)* Change add-budget-watchdog (issue #80)
+- *(budget)* Documentación de watchdog y notificaciones
+
+### Features
+
+- *(budget)* Watchdog de presupuesto diario con degrade opcional
+- *(notifications)* Notificaciones de escritorio de eventos
+
+### Miscellaneous Tasks
+
+- *(openspec)* Archive add-budget-watchdog (issue #80)
+
+### Testing
+
+- *(budget)* Tests RED de watchdog y notificaciones
+- *(notifications)* Tests RED de eventos de notificación
 ## [0.8.0] - 2026-12-07
 
 ### Documentation
