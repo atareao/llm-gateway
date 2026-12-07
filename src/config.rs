@@ -40,6 +40,11 @@ pub struct GatewayConfig {
     /// Bloque opcional de límites del gateway; ausente ⇒ defaults.
     #[serde(default)]
     pub limits: Limits,
+    /// Mapa opcional de aliases de modelos (D2): `<identidad_canónica> →
+    /// [<proveedor>:<slug>]`. Un slug cualificado solo puede aparecer en una
+    /// entrada; la validación rechaza los duplicados al arrancar.
+    #[serde(default)]
+    pub model_aliases: Option<HashMap<String, Vec<String>>>,
 }
 
 /// Límites del gateway.
@@ -219,6 +224,11 @@ pub enum BackendKind {
     OpenrouterFree,
     /// Backend dinámico que se expande a la lista curada de modelos de pago.
     OpenrouterPaid,
+    /// Backend dinámico del proveedor CheaperInference (change
+    /// `add-cheaperinference-provider`). RED: solo el vocabulario de config
+    /// para tipar los tests; la expansión vía `Provider` llega en GREEN.
+    #[serde(rename = "cheaperinference")]
+    CheaperInference,
 }
 
 impl BackendKind {
@@ -228,6 +238,7 @@ impl BackendKind {
             Self::Static => "static",
             Self::OpenrouterFree => "openrouter_free",
             Self::OpenrouterPaid => "openrouter_paid",
+            Self::CheaperInference => "cheaperinference",
         }
     }
 }
@@ -367,7 +378,9 @@ impl Backend {
     pub fn is_dynamic(&self) -> bool {
         matches!(
             self.kind,
-            BackendKind::OpenrouterFree | BackendKind::OpenrouterPaid
+            BackendKind::OpenrouterFree
+                | BackendKind::OpenrouterPaid
+                | BackendKind::CheaperInference
         )
     }
 
@@ -460,6 +473,12 @@ fn validate(config: &GatewayConfig) -> Result<()> {
         bail!("config: limits.max_request_bytes = 0; debe ser mayor que 0");
     }
 
+    // D2: un slug cualificado (`<proveedor>:<slug>`) solo puede declararse en
+    // una entrada de `model_aliases`.
+    if let Some(aliases) = &config.model_aliases {
+        crate::providers::build_alias_table(aliases)?;
+    }
+
     // D5: el catálogo de descubrimiento es único por `base_url`, así que todos
     // los backends dinámicos que la comparten deben refrescarlo con el mismo
     // TTL efectivo. Se conserva el primero visto para que el error determinista
@@ -481,7 +500,9 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                         );
                     }
                 }
-                BackendKind::OpenrouterFree | BackendKind::OpenrouterPaid => {
+                BackendKind::OpenrouterFree
+                | BackendKind::OpenrouterPaid
+                | BackendKind::CheaperInference => {
                     if backend.api_key_env.as_deref().is_none_or(str::is_empty) {
                         bail!(
                             "config: la ruta '{}' backend '{}' es de tipo {} y requiere 'api_key_env'",

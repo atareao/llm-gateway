@@ -7,7 +7,7 @@ Proxy local compatible con la API de OpenAI que enruta cada petición a una cade
 
 ### Requirement: Configuración de rutas por YAML
 
-El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o la ruta indicada por `GATEWAY_CONFIG`) que define una lista de rutas; cada ruta tiene un `name` y una lista ordenada `backend`. Cada `Backend` SHALL tener un `kind` opcional (`static` por defecto u `openrouter_free`). Un `Backend` con `kind: static` SHALL requerir `base_url` y `model`. Un `Backend` con `kind: openrouter_free` SHALL requerir `base_url` y `api_key_env`, SHALL aceptar un `profile` opcional (`architect` | `code` | `writer`, default `code`) y un bloque `discovery` opcional. El bloque `Discovery` SHALL aplicar defaults por campo: `refresh_interval_ms` (default `300000`) y `blacklist_cooldown_ms` (default `60000`); `min_context` y `overrides` SHALL ser opcionales. Un bloque `discovery` con solo `min_context` SHALL ser válido. Los valores explícitos de `refresh_interval_ms` o `blacklist_cooldown_ms` iguales a `0` SHALL ser error de configuración que indique la ruta y el backend.
+El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o la ruta indicada por `GATEWAY_CONFIG`) que define una lista de rutas; cada ruta tiene un `name` y una lista ordenada `backend`. Cada `Backend` SHALL tener un `kind` opcional (`static` por defecto, `openrouter_free` o `cheaperinference`). Un `Backend` con `kind: static` SHALL requerir `base_url` y `model`. Un `Backend` con `kind: openrouter_free` SHALL requerir `base_url` y `api_key_env`, SHALL aceptar un `profile` opcional (`architect` | `code` | `writer`, default `code`) y un bloque `discovery` opcional. Un `Backend` con `kind: cheaperinference` SHALL usar la misma forma de config que los backends dinámicos existentes (`base_url`, `api_key_env`, `timeout_ms` y bloque `discovery` opcionales). El bloque `Discovery` SHALL aplicar defaults por campo: `refresh_interval_ms` (default `300000`) y `blacklist_cooldown_ms` (default `60000`); `min_context` y `overrides` SHALL ser opcionales. Un bloque `discovery` con solo `min_context` SHALL ser válido. Los valores explícitos de `refresh_interval_ms` o `blacklist_cooldown_ms` iguales a `0` SHALL ser error de configuración que indique la ruta y el backend. El gateway SHALL aceptar además un bloque top-level `model_aliases` opcional, un mapa `<identidad_canónica> → [<proveedor>:<slug>]`; si un mismo slug aparece en dos entradas, la validación de config SHALL fallar al arrancar.
 
 - `pub struct Discovery { pub refresh_interval_ms: u64, pub blacklist_cooldown_ms: u64, pub min_context: Option<u32>, pub overrides: Option<ClassifyOverrides> }`
 - `refresh_interval_ms` SHALL deserializarse con `#[serde(default = "default_refresh_interval_ms")]`.
@@ -19,6 +19,11 @@ El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o
 - **GIVEN** un `gateway.yaml` con una ruta `mech-writer` y dos backends
 - **WHEN** se carga la config
 - **THEN** la ruta existe con 2 backends en orden
+
+#### Scenario: Config válida con CheaperInference
+- **GIVEN** un `gateway.yaml` con una ruta cuyo backend declara `kind: cheaperinference` y `api_key_env: CHEAPERINFERENCE_API_KEY`
+- **WHEN** arranca el gateway
+- **THEN** la config se valida y la ruta funciona con el proveedor
 
 #### Scenario: Ruta sin backends
 - **GIVEN** una ruta con `backend: []`
@@ -74,6 +79,11 @@ El gateway SHALL configurarse con un fichero YAML (por defecto `gateway.yaml`, o
 - **GIVEN** un bloque `discovery` con `refresh_interval_ms: 0`
 - **WHEN** se valida
 - **THEN** error de configuración que indica ruta, backend y campo
+
+#### Scenario: Alias duplicado rechazado
+- **GIVEN** `model_aliases` donde un mismo slug aparece en dos identidades
+- **WHEN** arranca el gateway
+- **THEN** la validación de config falla con mensaje que identifica el slug y las dos entradas
 
 ### Requirement: Endpoint compatible con OpenAI
 
@@ -299,12 +309,12 @@ El gateway SHALL registrar, por cada petición a `/v1/chat/completions`:
 
 Y por cada intento contra un backend:
 
-- `llm_gateway_backend_attempts_total{route,backend,result}` con `result` en `success`, `upstream_error`, `retryable_status`, `transport_error`, `first_byte_timeout`, `missing_api_key`, `body_error` o `no_tool_call`.
+- `llm_gateway_backend_attempts_total{route,backend,provider,result}` con `provider` en `openrouter`, `cheaperinference` o `static` y `result` en `success`, `upstream_error`, `retryable_status`, `transport_error`, `first_byte_timeout`, `missing_api_key`, `body_error` o `no_tool_call`.
 - `llm_gateway_backend_duration_seconds{route,backend}` como histograma con los mismos buckets.
 
 Las peticiones rechazadas antes de resolver ruta SHALL incrementar `llm_gateway_errors_total{kind}` con `kind` en `invalid_request` o `model_not_found`.
 
-El `outcome` de la petición SHALL ser `success` cuando el backend elegido devuelva una respuesta `2xx`; SHALL ser `upstream_error` cuando el backend elegido devuelva una respuesta **no `2xx` y no reintentable** (pasada tal cual al cliente); SHALL ser `all_failed` cuando se agote la cadena de backends sin obtener respuesta. El `result` del intento SHALL ser `upstream_error` en el mismo caso de respuesta no `2xx` no reintentable.
+El `outcome` de la petición SHALL ser `success` cuando el backend elegido devuelva una respuesta `2xx`; SHALL ser `upstream_error` cuando el backend elegido devuelva una respuesta **no `2xx` y no reintentable** (pasada tal cual al cliente); SHALL ser `all_failed` cuando se agote la cadena de backends sin obtener respuesta. El `result` del intento SHALL ser `upstream_error` en el mismo caso de respuesta no `2xx` no reintentable. Los gauges `llm_gateway_selected_model_price_usd` y `llm_gateway_allowlist_price_usd` SHALL incorporar el mismo atributo `provider` con el nombre del proveedor del backend. El evento `gateway_requests` SHALL incluir el campo `provider` del backend que atendió la petición.
 
 **Scenarios:**
 
@@ -358,6 +368,12 @@ El `outcome` de la petición SHALL ser `success` cuando el backend elegido devue
 - **GIVEN** un backend con `api_key_env` apuntando a una variable no definida
 - **WHEN** se intenta usar
 - **THEN** acumula `result="missing_api_key"` y se pasa al siguiente backend
+
+#### Scenario: Atributo provider en el intento
+- **GIVEN** una petición atendida por un candidato de CheaperInference
+- **WHEN** se registran las métricas
+- **THEN** `llm_gateway_backend_attempts_total{provider="cheaperinference",...}` vale `1`
+- **AND** el evento `gateway_requests` lleva `provider="cheaperinference"`
 
 ### Requirement: Logs estructurados correlacionados
 
@@ -790,7 +806,7 @@ El gateway SHALL clasificar cada modelo free elegible en los perfiles `architect
 
 ### Requirement: Expansión y rotación de backends dinámicos
 
-En cada petición, el gateway SHALL expandir cada `Backend` de tipo `openrouter_free` a la lista de modelos concretos clasificados para su perfil, en la misma posición que ocupa dentro de la ruta, y SHALL excluir los modelos en blacklist. Por defecto (`discovery.rotation` ausente o `false`), el gateway SHALL aplicar selección pegajosa: SHALL mantener como primer candidato el modelo elegido en la expansión anterior de ese `(route, backend)` mientras siga siendo elegible (presente en el catálogo y no en blacklist); si no hay estado previo o el modelo pegajoso deja de ser elegible, SHALL elegir el primer modelo de la clasificación y SHALL mantenerlo. El resto de modelos elegibles SHALL seguir en el orden de la clasificación como cadena de failover. Con `discovery.rotation: true`, el gateway SHALL aplicar rotación round-robin entre peticiones sucesivas, de modo que el orden de expansión avance en cada petición. El candidato resultante SHALL ser una estructura ligera que contenga únicamente el índice de slot, `model`, `base_url`, `timeout_ms`, `api_key_env` y el cooldown de blacklist aplicable; la expansión no SHALL clonar el `Backend` completo (ni `discovery`, ni `overrides`, ni `warmup`). La resolución del modelo, la cabecera de autenticación, el timeout y el marcado en blacklist SHALL producir exactamente los mismos valores que antes del cambio.
+En cada petición, el gateway SHALL expandir cada `Backend` de tipo `openrouter_free` a la lista de modelos concretos clasificados para su perfil, en la misma posición que ocupa dentro de la ruta, y SHALL excluir los modelos en blacklist. Por defecto (`discovery.rotation` ausente o `false`), el gateway SHALL aplicar selección pegajosa: SHALL mantener como primer candidato el modelo elegido en la expansión anterior de ese `(route, backend)` mientras siga siendo elegible (presente en el catálogo y no en blacklist); si no hay estado previo o el modelo pegajoso deja de ser elegible, SHALL elegir el primer modelo de la clasificación y SHALL mantenerlo. El resto de modelos elegibles SHALL seguir en el orden de la clasificación como cadena de failover. Con `discovery.rotation: true`, el gateway SHALL aplicar rotación round-robin entre peticiones sucesivas, de modo que el orden de expansión avance en cada petición. El candidato resultante SHALL ser una estructura ligera que contenga únicamente el índice de slot, `model`, `base_url`, `timeout_ms`, `api_key_env` y el cooldown de blacklist aplicable; la expansión no SHALL clonar el `Backend` completo (ni `discovery`, ni `overrides`, ni `warmup`). La resolución del modelo, la cabecera de autenticación, el timeout y el marcado en blacklist SHALL producir exactamente los mismos valores que antes del cambio. Tras expandir los backends dinámicos, los candidatos disponibles SHALL agruparse por identidad canónica y ordenarse según el requirement "Identidad canónica de modelo y arbitraje de precio" (precio ascendente, `is_free` primero, desempate por orden de config). La rotación, la blacklist y el failover SHAN'T cambiar de semántica.
 
 **Scenarios:**
 
@@ -846,6 +862,12 @@ En cada petición, el gateway SHALL expandir cada `Backend` de tipo `openrouter_
 - **GIVEN** dos backends dinámicos con perfiles distintos que producen modelos solapados
 - **WHEN** se consulta `GET /v1/models`
 - **THEN** cada identificador aparece una sola vez
+
+#### Scenario: Failover tras el más barato funciona como siempre
+- **GIVEN** una ruta cuyo primer candidato (el más barato) responde `503` reintentable
+- **WHEN** llega una petición
+- **THEN** el siguiente candidato del grupo (segundo proveedor del mismo modelo) es el siguiente intento
+- **AND** `llm_gateway_failover_total{route}` vale `1`
 
 ### Requirement: Blacklist dinámica de modelos
 
@@ -1405,3 +1427,64 @@ limits:
 - **GIVEN** un gateway con `limits.max_request_bytes: 1024`
 - **WHEN** se llama a `GET /v1/models`, `GET /healthz` o `GET /metrics`
 - **THEN** responden con normalidad; el límite no les afecta
+
+### Requirement: Abstracción de proveedores (trait `Provider`)
+
+El gateway SHALL definir un trait `Provider` en `src/providers/` que normalice la obtención de catálogos a `Vec<ProviderModel>`, con precios en USD por millón de tokens (`input_price_per_m`, `output_price_per_m`), flags `tool_use`, `streaming` e `is_free`. La implementación de OpenRouter SHALL preservar el comportamiento actual del catálogo (filtros, cache TTL, cuota free) y las implementaciones SHALL poder fallar de forma independiente sin afectar a los demás proveedores de la misma ruta.
+
+#### Scenario: Catálogo de un proveedor caído no afecta al resto
+- **GIVEN** una ruta con backends de OpenRouter y CheaperInference
+- **WHEN** el catálogo de CheaperInference responde error de red
+- **THEN** la expansión sigue produciendo los candidatos de OpenRouter
+- **AND** se registra un evento de error de descubrimiento con `provider="cheaperinference"`
+
+#### Scenario: Regresión del catálogo de OpenRouter
+- **GIVEN** la configuración existente con `openrouter_free` y `openrouter_paid`
+- **WHEN** el gateway arranca y refresca el catálogo
+- **THEN** los candidatos y su clasificación por perfil son los mismos que antes del cambio
+
+### Requirement: Proveedor CheaperInference
+
+El gateway SHALL soportar `kind: cheaperinference` en la config de rutas, con `base_url`, `api_key_env`, `timeout_ms` y bloque `discovery` como el resto de backends dinámicos. El catálogo SHALL obtenerse de `GET {base_url}/v1/models` con `Authorization: Bearer` y el chat de `POST {base_url}/v1/chat/completions`, donde `{base_url}` es el **host de la API** (p. ej. `https://api.cheaperinference.com`, sin prefijo de ruta; el gateway añade `/v1`). De la respuesta SHALL considerarse solo `type=="text"`; `features` que contenga `tool-use` mapea a `tool_use=true`; `capabilities.streaming` a `streaming`; `is_free` se toma del campo homónimo; los precios SHALL parsearse de `pricing.input_per_million` y `pricing.output_per_million` (strings decimales, precio efectivo ya descontado) a USD/1M; un precio ausente, no finito (`NaN`/`inf`) o negativo SHALL tratarse como **desconocido** (nunca como gratuito ni como `0`). Sin API key resoluble, el proveedor SHALL quedar excluido con `result="missing_api_key"` como el resto de backends.
+
+#### Scenario: Expansión del catálogo de CheaperInference
+- **GIVEN** un backend `kind: cheaperinference` con catálogo disponible
+- **WHEN** se expande la ruta
+- **THEN** se generan candidatos por cada modelo `type=="text"` elegible
+- **AND** ningún modelo `embedding`, `image`, `rerank` u otro tipo no-text produce candidato
+
+#### Scenario: API key ausente
+- **GIVEN** un backend `cheaperinference` con `api_key_env` sin resolver
+- **WHEN** se expande la ruta
+- **THEN** el proveedor se excluye de los candidatos con `result="missing_api_key"`
+- **AND** los candidatos del resto de proveedores de la ruta siguen disponibles
+
+### Requirement: Identidad canónica de modelo y arbitraje de precio
+
+El gateway SHALL asignar a cada candidato dinámico una identidad canónica: para OpenRouter, el modelo sin prefijo `vendor/` ni sufijo `:tag`; para CheaperInference, el id; todo en minúsculas. La tabla opcional `model_aliases` de la config SHALL poder agrupar explícitamente slugs cualificados por proveedor (`"<proveedor>:<slug>"`). Los candidatos de la misma identidad canónica disponibles en la misma expansión SHALL ordenarse por precio (blend del ledger) ascendente, con `is_free` primero, y desempate por orden de config; los demás grupos SHALL conservar el orden de expansión original. Los modelos con sufijos de precio propio (`-batch`, `-fast`, …) SHALL tratarse como modelos distintos.
+
+#### Scenario: Mismo modelo en dos proveedores gana el más barato
+- **GIVEN** el modelo canónico `deepseek-chat-v3.1` disponible en OpenRouter a 1.25 USD/1M y en CheaperInference a 0.8125 USD/1M
+- **WHEN** se expande la ruta
+- **THEN** el primer candidato es el de CheaperInference
+- **AND** el de OpenRouter queda como fallback inmediato
+
+#### Scenario: Empate de precio mantiene el orden de config
+- **GIVEN** el mismo modelo canónico al mismo precio en ambos proveedores
+- **WHEN** se expande la ruta
+- **THEN** el orden entre ellos es el orden de los backends en la config
+
+#### Scenario: Alias agrupa nombres distintos
+- **GIVEN** `model_aliases` con `deepseek-chat-v3.1: ["openrouter:deepseek/deepseek-chat-v3.1", "cheaperinference:deepseek-v3.1"]`
+- **WHEN** se expande la ruta
+- **THEN** ambos slugs comparten identidad canónica y se arbitran por precio
+
+#### Scenario: Gate de cuota cerrado desplaza al siguiente más barato
+- **GIVEN** el candidato free de OpenRouter (precio 0) con el gate de cuota cerrado y el mismo modelo canónico disponible en CheaperInference de pago
+- **WHEN** se expande la ruta
+- **THEN** el primer candidato disponible es el de CheaperInference
+
+#### Scenario: Sufijos de precio propio no se deduplican
+- **GIVEN** `model-a` y `model-a-batch` presentes en ambos proveedores
+- **WHEN** se expande la ruta
+- **THEN** `model-a` se arbitra solo entre los `model-a` y `model-a-batch` solo entre los `-batch`

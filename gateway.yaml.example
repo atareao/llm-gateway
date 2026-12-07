@@ -141,6 +141,37 @@ route:
       - base_url: "https://openrouter.ai/api/v1"   # último recurso estático
         model: "<REEMPLAZA-modelo-final>"
         api_key_env: "OPENROUTER_API_KEY"
+  # Ruta de ahorro: proveedor de descuento CheaperInference. El catálogo se
+  # obtiene de `GET {base_url}/v1/models` con `Authorization: Bearer` (la base
+  # NO incluye `/v1`: el gateway la añade). Solo se consideran modelos de texto
+  # (`type: "text"`) y los precios son los efectivos ya descontados (USD/1M),
+  # nunca los de lista. Entre modelos equivalentes (misma identidad canónica,
+  # ver `model_aliases` más abajo) se sirve siempre el más barato.
+  - name: savings
+    backend:
+      - kind: cheaperinference
+        base_url: "https://api.cheaperinference.com"
+        api_key_env: "CHEAPERINFERENCE_API_KEY"
+        # Opcional. No-stream: timeout total (default 120s si se omite).
+        # Streaming: timeout de primer byte (default 5s).
+        timeout_ms: 30000
+        discovery:
+          # TTL del catálogo local (ms); el refresco es on-demand al vencer.
+          refresh_interval_ms: 300000
+          # Cooldown tras un fallo reintentable del modelo (429/5xx, Retry-After).
+          blacklist_cooldown_ms: 60000
+
+# Aliases de modelos (opcional). Agrupa slugs cualificados por proveedor
+# (`"<proveedor>:<slug>"`) bajo una misma identidad canónica para que el
+# arbitraje los trate como el mismo modelo y elija el más barato. La identidad
+# canónica natural ya elimina `vendor/` y `:tag` de OpenRouter y usa el id de
+# CheaperInference tal cual; los aliases solo hacen falta para unir slugs que
+# NO coinciden entre proveedores. Un mismo slug solo puede aparecer en una
+# entrada: la validación rechaza la config si se duplica.
+# model_aliases:
+#   "deepseek-v3.1":
+#     - "openrouter:deepseek/deepseek-chat-v3.1"
+#     - "cheaperinference:deepseek-v3.1"
 
 # Observabilidad (opcional). Ausente → el gateway no exporta nada por OTLP y
 # solo expone /metrics en formato Prometheus, como antes.

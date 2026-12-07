@@ -645,3 +645,47 @@ async fn transport_failure_logs_backend_and_cause() {
         "el `warn` debe describir el fallo de warmup: {line}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Auditoría — warmup sobre un backend CheaperInference: la base se normaliza
+// con `/v1` igual que la expansión (`{base}/v1/chat/completions`)
+// ---------------------------------------------------------------------------
+
+/// Un backend `kind: cheaperinference` declara `base_url` **sin** prefijo de
+/// API; el warmup debe apuntar a `{base}/v1/chat/completions` (el mismo helper
+/// de normalización que usa la expansión), no a `{base}/chat/completions`.
+#[tokio::test]
+async fn warmup_for_cheaperinference_backend_hits_v1_chat_path() {
+    let (backend, requests) = spawn_capturing_backend().await;
+    // `spawn_capturing_backend` devuelve `http://addr/v1`; le quitamos el
+    // sufijo para simular la config sin prefijo de API.
+    let plain = backend.trim_end_matches("/v1").to_owned();
+    let yaml = format!(
+        r#"route:
+  - name: ci-warmup
+    backend:
+      - kind: cheaperinference
+        base_url: "{plain}"
+        model: "deepseek-v3.1"
+        warmup:
+          interval_ms: 60000
+"#
+    );
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let state = AppState::new(config).expect("construir AppState");
+
+    let ok = warmup_once(&state, 0, 0).await;
+    assert!(ok, "el warmup contra el mock /v1 debe responder 200");
+
+    let captured = requests.lock().expect("lock del mock");
+    assert_eq!(
+        captured.len(),
+        1,
+        "el mock debe ver exactamente un warmup: {captured:?}"
+    );
+    assert_eq!(
+        captured[0].path, "/v1/chat/completions",
+        "el warmup de CI debe pedir la ruta /v1/chat/completions"
+    );
+    assert_eq!(captured[0].method, "POST");
+}

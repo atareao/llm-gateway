@@ -319,11 +319,13 @@ fn ledger_pair_attrs(route: &str, model: &str) -> Vec<KeyValue> {
     ]
 }
 
-/// Atributos `route`, `model`, `side` del gauge de precio del seleccionado.
-fn ledger_price_attrs(route: &str, model: &str, side: LedgerSide) -> Vec<KeyValue> {
+/// Atributos `route`, `model`, `provider`, `side` del gauge de precio del
+/// seleccionado.
+fn ledger_price_attrs(route: &str, model: &str, provider: &str, side: LedgerSide) -> Vec<KeyValue> {
     vec![
         KeyValue::new("route", route.to_owned()),
         KeyValue::new("model", model.to_owned()),
+        KeyValue::new("provider", provider.to_owned()),
         KeyValue::new("side", side.label()),
     ]
 }
@@ -474,21 +476,27 @@ impl Metrics {
                     .iter()
                     .map(|backend| {
                         let id = backend_id(backend);
+                        // D4: el atributo `provider` identifica al proveedor del
+                        // backend (`static`, `openrouter`, `cheaperinference`).
+                        let provider = crate::providers::provider_name(backend.kind);
                         let attempts = std::array::from_fn(|result| {
                             vec![
                                 KeyValue::new("route", route.name.clone()),
                                 KeyValue::new("backend", id.clone()),
+                                KeyValue::new("provider", provider.to_owned()),
                                 KeyValue::new("result", ATTEMPT_RESULTS[result].label()),
                             ]
                         });
                         let duration = vec![
                             KeyValue::new("route", route.name.clone()),
                             KeyValue::new("backend", id.clone()),
+                            KeyValue::new("provider", provider.to_owned()),
                         ];
                         let warmups = std::array::from_fn(|result| {
                             vec![
                                 KeyValue::new("route", route.name.clone()),
                                 KeyValue::new("backend", id.clone()),
+                                KeyValue::new("provider", provider.to_owned()),
                                 KeyValue::new(
                                     "result",
                                     if result == 0 { "success" } else { "failure" },
@@ -757,17 +765,20 @@ impl Metrics {
         &self,
         route: &str,
         model: &str,
+        provider: &str,
         pin: Option<f64>,
         pout: Option<f64>,
     ) {
         if let Some(pin) = pin {
-            self.selected_price
-                .record(pin, &ledger_price_attrs(route, model, LedgerSide::Prompt));
+            self.selected_price.record(
+                pin,
+                &ledger_price_attrs(route, model, provider, LedgerSide::Prompt),
+            );
         }
         if let Some(pout) = pout {
             self.selected_price.record(
                 pout,
-                &ledger_price_attrs(route, model, LedgerSide::Completion),
+                &ledger_price_attrs(route, model, provider, LedgerSide::Completion),
             );
         }
     }
@@ -781,9 +792,14 @@ impl Metrics {
     /// Cuando un modelo sale de la lista curada, su última serie queda huérfana
     /// hasta reiniciar (el SDK OTel no borra series): ver las notas de la
     /// auditoría del Grupo 5 en `docs/observability-ledger.md`.
-    pub fn set_allowlist_price(&self, model: &str, blend: f64) {
-        self.allowlist_price
-            .record(blend, &[KeyValue::new("model", model.to_owned())]);
+    pub fn set_allowlist_price(&self, model: &str, provider: &str, blend: f64) {
+        self.allowlist_price.record(
+            blend,
+            &[
+                KeyValue::new("model", model.to_owned()),
+                KeyValue::new("provider", provider.to_owned()),
+            ],
+        );
     }
 
     /// Fija el tamaño actual de la blacklist dinámica.
@@ -899,6 +915,7 @@ mod tests {
     /// aislamiento entre tests se consigue con conjuntos de etiquetas únicos.
     fn config(route_name: &str, warmup: bool) -> GatewayConfig {
         GatewayConfig {
+            model_aliases: None,
             route: vec![Route {
                 name: route_name.to_owned(),
                 backend: vec![Backend {
@@ -1193,6 +1210,7 @@ mod tests {
     /// Config con un único backend dinámico (`openrouter_free`) sobre `base_url`.
     fn dynamic_config(base_url: &str) -> GatewayConfig {
         GatewayConfig {
+            model_aliases: None,
             route: vec![Route {
                 name: "discovery-metrics".to_owned(),
                 backend: vec![Backend {
@@ -1559,7 +1577,13 @@ mod tests {
     #[test]
     fn selected_price_gauge_reflects_current_price() {
         let metrics = Metrics::new(&config("ledger-precio-sel", false));
-        metrics.set_selected_model_price("ledger-precio-sel", "acme/flash-a", Some(2.0), Some(8.0));
+        metrics.set_selected_model_price(
+            "ledger-precio-sel",
+            "acme/flash-a",
+            "openrouter",
+            Some(2.0),
+            Some(8.0),
+        );
 
         let text = metrics.render();
         let pin = ledger_line(
@@ -1588,7 +1612,13 @@ mod tests {
 
         // Republicar: el lado conocido se sobrescribe; el desconocido conserva
         // el último valor publicado (gauge de estado).
-        metrics.set_selected_model_price("ledger-precio-sel", "acme/flash-a", Some(2.5), None);
+        metrics.set_selected_model_price(
+            "ledger-precio-sel",
+            "acme/flash-a",
+            "openrouter",
+            Some(2.5),
+            None,
+        );
         let text = metrics.render();
         let pin = ledger_line(
             &text,
@@ -1620,7 +1650,13 @@ mod tests {
         // Un modelo sin precio conocido no publica ninguna serie. La etiqueta
         // del modelo es única de este test: otros tests de selección publican
         // los suyos en el registro global compartido.
-        metrics.set_selected_model_price("ledger-precio-sel", "sel/sin-precio", None, None);
+        metrics.set_selected_model_price(
+            "ledger-precio-sel",
+            "sel/sin-precio",
+            "openrouter",
+            None,
+            None,
+        );
         let text = metrics.render();
         assert!(
             ledger_line(
@@ -1642,8 +1678,8 @@ mod tests {
     #[test]
     fn allowlist_price_gauge_publishes_one_series_per_model() {
         let metrics = Metrics::new(&config("ledger-precio-allow", false));
-        metrics.set_allowlist_price("ledger/curado-a", 0.04);
-        metrics.set_allowlist_price("ledger/curado-b", 0.1);
+        metrics.set_allowlist_price("ledger/curado-a", "openrouter", 0.04);
+        metrics.set_allowlist_price("ledger/curado-b", "openrouter", 0.1);
 
         let text = metrics.render();
         let series = text
@@ -1668,7 +1704,7 @@ mod tests {
         );
 
         // Republicar actualiza el valor sin duplicar la serie.
-        metrics.set_allowlist_price("ledger/curado-a", 0.05);
+        metrics.set_allowlist_price("ledger/curado-a", "openrouter", 0.05);
         let text = metrics.render();
         let series = text
             .lines()
@@ -1704,10 +1740,11 @@ mod tests {
         metrics.set_selected_model_price(
             "ledger-sin-request-id",
             "acme/flash-a",
+            "openrouter",
             Some(2.0),
             Some(8.0),
         );
-        metrics.set_allowlist_price("curado/sin-request-id", 0.04);
+        metrics.set_allowlist_price("curado/sin-request-id", "openrouter", 0.04);
 
         let text = metrics.render();
         assert!(
