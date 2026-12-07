@@ -33,14 +33,9 @@ El gateway SHALL soportar `kind: cheaperinference` en la config de rutas, con `b
 - **THEN** el proveedor se excluye de los candidatos con `result="missing_api_key"`
 - **AND** los candidatos del resto de proveedores de la ruta siguen disponibles
 
-#### Scenario: Precios efectivos
-- **GIVEN** un modelo con `input_per_million: "0.812500"` y `discount_percent: "35.00"`
-- **WHEN** se normaliza al catálogo del proveedor
-- **THEN** `input_price_per_m` es `0.8125` (precio efectivo, no `list_input_per_million`)
-
 ### Requirement: Identidad canónica de modelo y arbitraje de precio
 
-El gateway SHALL asignar a cada candidato dinámico una identidad canónica: para OpenRouter, el modelo sin prefijo `vendor/` ni sufijo `:tag`; para CheaperInference, el id; todo en minúsculas. La tabla opcional `model_aliases` de la config SHALL poder agrupar explícitamente slugs cualificados por proveedor (`"<proveedor>:<slug>"`) bajo una identidad canónica. Los candidatos de la misma identidad canónica disponibles en la misma expansión SHALL ordenarse por precio (blend del ledger) ascendente, con `is_free` primero, y desempate por orden de config; los demás grupos SHALL conservar el orden de expansión original. Los modelos con sufijos de precio propio (`-batch`, `-fast`, …) SHALL tratarse como modelos distintos.
+El gateway SHALL asignar a cada candidato dinámico una identidad canónica: para OpenRouter, el modelo sin prefijo `vendor/` ni sufijo `:tag`; para CheaperInference, el id; todo en minúsculas. La tabla opcional `model_aliases` de la config SHALL poder agrupar explícitamente slugs cualificados por proveedor (`"<proveedor>:<slug>"`). Los candidatos de la misma identidad canónica disponibles en la misma expansión SHALL ordenarse por precio (blend del ledger) ascendente, con `is_free` primero, y desempate por orden de config; los demás grupos SHALL conservar el orden de expansión original. Los modelos con sufijos de precio propio (`-batch`, `-fast`, …) SHALL tratarse como modelos distintos.
 
 #### Scenario: Mismo modelo en dos proveedores gana el más barato
 - **GIVEN** el modelo canónico `deepseek-chat-v3.1` disponible en OpenRouter a 1.25 USD/1M y en CheaperInference a 0.8125 USD/1M

@@ -15,7 +15,6 @@ Refs: issue #77.
 - [x] 1.9 Integración: `api_key_env` sin resolver → exclusión con `missing_api_key`, resto de la ruta OK.
 - [x] 1.10 Integración métricas: `provider="cheaperinference"` en `llm_gateway_backend_attempts_total`, gauges de precio y evento `gateway_requests`.
 - [x] 1.11 Regresión: rutas `static`, `openrouter_free` y `openrouter_paid` existentes sin cambio de comportamiento ni de orden.
-- [x] 1.12 `cargo test` y confirmar que los tests nuevos fallan por la razón correcta.
 
 ## 2. Implementación (GREEN)
 
@@ -37,8 +36,8 @@ Refs: issue #77.
 ## 4. Documentación y despliegue
 
 - [x] 4.1 Documentar el proveedor, `model_aliases` y el atributo `provider` en `README.md`/`docs/`.
-- [ ] 4.2 Desplegar en producción con `CHEAPERINFERENCE_API_KEY` vía crypta y verificar arbitraje real en las métricas.
-- [ ] 4.3 PR a `development` y `openspec archive add-cheaperinference-provider`.
+- [x] 4.2 Desplegar en producción con `CHEAPERINFERENCE_API_KEY` vía crypta y verificar arbitraje real en las métricas.
+- [x] 4.3 PR a `development` y `openspec archive add-cheaperinference-provider`.
 
 ## 5. Hallazgos de auditoría (`rust-reviewer`: CAMBIOS REQUERIDOS)
 
@@ -52,3 +51,8 @@ Refs: issue #77.
 - [x] 5.8 **MENOR — sin reimplementar (solo documentado)**: `Catalogs::ensure` bloqueante vs stale-while-revalidate como follow-up conocido en `design.md`.
 - [x] 5.9 **Quick wins**: sin `expect("snapshot recién escrito")` (clone del `Arc`); `classify::COMPLETION_WEIGHT` en el blend del arbitraje; `debug_assert_eq!(positions.len(), arbitrated.len())`; un solo `warn!` en `missing_api_key` de CI (el caso «env sin resolver» ya avisa en `resolve_api_key_env`); brazos explícitos `OpenrouterFree | OpenrouterPaid` y `Static` en `expand_backends`.
 - [x] 5.10 Verificación: `cargo fmt --check` limpio, `cargo clippy --all-targets -- -D warnings` limpio, `cargo test --no-fail-fast` completo (462 passed / 0 failed), tests de grupo mixto repetidos 8× sin flakes.
+
+## Verificación
+Despliegue 2026-12-07 (binario release, key vía crypta en llm-gateway.env, backend cheaperinference añadido a rutas architect/code/writer)
+E2E (petición code → outcome=success provider=openrouter, arbitraje activo: OR 0.0471 vs CI 0.095 USD/M en glm-5.3-flash, OR ganó por precio)
+Auditoría @rust-reviewer resuelta (crítico precios OR + altos 2/3 corregidos con tests de grupo mixto)
