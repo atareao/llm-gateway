@@ -23,6 +23,7 @@
 //! `tool_choice` tampoco se aplica en streaming: los `tool_calls` llegarían como
 //! deltas SSE y detectarlos obligaría a bufferizar, rompiendo el passthrough.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -45,6 +46,8 @@ use crate::config::{Backend, BackendKind, GatewayConfig, Route};
 use crate::discovery::Registry;
 use crate::error::AppError;
 use crate::metrics::{AttemptResult, GlobalOutcome, Metrics, Outcome};
+use crate::providers::ArbitrationCandidate;
+use crate::providers::cheaperinference::Catalogs as CiCatalogs;
 
 /// Timeout de establecimiento de conexión hacia un backend, para que un
 /// backend caído no deje la petición colgada antes de decidir el failover.
@@ -131,6 +134,11 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     /// Registro de descubrimiento del catálogo dinámico.
     pub discovery: Arc<Registry>,
+    /// Cachés de catálogo de CheaperInference por `base_url` (D1).
+    pub ci_catalogs: CiCatalogs,
+    /// Tabla de aliases `model_aliases` construida al arrancar (D2); `None`
+    /// si la config no declara el bloque.
+    pub aliases: Option<crate::providers::AliasTable>,
 }
 
 impl AppState {
@@ -149,12 +157,29 @@ impl AppState {
 
         let metrics = Arc::new(Metrics::new(&config));
         let discovery = Arc::new(Registry::new(&config, client.clone(), Arc::clone(&metrics)));
+        let aliases = config.model_aliases.as_ref().and_then(|aliases| {
+            match crate::providers::build_alias_table(aliases) {
+                Ok(table) => Some(table),
+                Err(err) => {
+                    // No se traga en silencio: la validación de config debía
+                    // rechazarla al arrancar, así que aquí solo se llega con
+                    // `AppState::new` sin validar (`main` valida).
+                    tracing::error!(
+                        error = %err,
+                        "config: model_aliases inválido; se ignora la tabla de aliases"
+                    );
+                    None
+                }
+            }
+        });
 
         Ok(Self {
             config: Arc::new(config),
             client,
             metrics,
             discovery,
+            ci_catalogs: CiCatalogs::default(),
+            aliases,
         })
     }
 }
@@ -328,10 +353,40 @@ async fn handle_chat_completions(
     }
 }
 
+/// Precio (`pin`, `pout`) del candidato en USD/Mtok: el que trae de la
+/// expansión (CheaperInference lo conoce en su catálogo normalizado) o, en su
+/// defecto, el del snapshot de OpenRouter (`discovery::model_price`).
+fn candidate_price(state: &AppState, candidate: &Candidate) -> Option<(f64, f64)> {
+    candidate.prices.or_else(|| {
+        state
+            .discovery
+            .model_price(&candidate.base_url, &candidate.model)
+    })
+}
+
+/// Publica el gauge `llm_gateway_selected_model_price_usd` del modelo que
+/// atendió la petición (D4): atributos `route`, `model`, `provider` y `side`.
+/// Para proveedores con descubrimiento (OpenRouter) el refresco ya publica el
+/// precio del seleccionado; esta publicación en el momento de servir es la que
+/// cubre a CheaperInference y repite la de OpenRouter (misma serie, sin serie
+/// nueva).
+fn record_selected_price(state: &AppState, route: &str, candidate: &Candidate) {
+    if let Some((pin, pout)) = candidate_price(state, candidate) {
+        state.metrics.set_selected_model_price(
+            route,
+            &candidate.model,
+            candidate.provider,
+            Some(pin),
+            Some(pout),
+        );
+    }
+}
+
 /// Candidato concreto tras expandir un backend de la ruta.
 ///
 /// Contiene solo los campos que el enrutado necesita, para no clonar el
 /// [`Backend`] completo (con su `discovery`, `warmup`, etc.) en el hot path.
+#[derive(Clone)]
 struct Candidate {
     /// Índice del backend en la configuración (slot para métricas).
     slot: usize,
@@ -352,6 +407,13 @@ struct Candidate {
     /// (`openrouter_free` con `discovery.respect_daily_quota`, por defecto `true`).
     /// Un `429` diario solo abre el gate si el candidato lo respeta.
     respect_daily_quota: bool,
+    /// Nombre del proveedor del backend (D4): `static`, `openrouter` o
+    /// `cheaperinference`. Va en las métricas y en el evento `gateway_requests`.
+    provider: &'static str,
+    /// Precio (`pin`, `pout`) del candidato en USD/Mtok, conocido en la
+    /// expansión (CheaperInference lo trae en su catálogo normalizado;
+    /// OpenRouter lo resuelve contra su snapshot en `model_price`).
+    prices: Option<(f64, f64)>,
 }
 
 impl Candidate {
@@ -375,6 +437,8 @@ impl Candidate {
             api_key_env: backend.api_key_env.clone(),
             dynamic_cooldown: None,
             free_tier: backend.kind == BackendKind::OpenrouterFree,
+            provider: crate::providers::provider_name(backend.kind),
+            prices: None,
             respect_daily_quota: backend.is_free_tier()
                 && backend
                     .discovery
@@ -396,6 +460,12 @@ impl Candidate {
         self
     }
 
+    /// Fija el precio del candidato en USD/Mtok (conocido en la expansión).
+    fn with_prices(mut self, prices: Option<(f64, f64)>) -> Self {
+        self.prices = prices;
+        self
+    }
+
     /// Identificador determinista del candidato, en el formato
     /// `<base_url>#<model>`, idéntico al de [`backend_id`].
     fn id(&self) -> String {
@@ -404,38 +474,275 @@ impl Candidate {
 }
 
 /// Expande cada backend de la ruta en su posición: los estáticos aportan un
-/// único candidato y los dinámicos (`openrouter_free`) se expanden a sus modelos
-/// elegibles, en orden y con rotación round-robin.
+/// único candidato y los dinámicos se expanden a sus modelos elegibles, en
+/// orden y con rotación round-robin.
+///
+/// Tras expandir y filtrar como hoy (blacklist, gate de cuota cerrado,
+/// `tool-use` si la petición lo exige), los candidatos dinámicos se agrupan por
+/// **identidad canónica** (D2) y se reordenan por precio (D3): el más barato de
+/// cada grupo primero, `is_free` delante, desempate por orden de config; cada
+/// grupo conserva la posición de su primer candidato. Los estáticos no
+/// participan y mantienen su slot.
 ///
 /// No clona el [`Backend`] completo: los candidatos se construyen campo a campo
 /// con [`Candidate::from_backend`].
-async fn expand_backends(state: &AppState, route_idx: usize, route: &Route) -> Vec<Candidate> {
+async fn expand_backends(
+    state: &AppState,
+    route_idx: usize,
+    route: &Route,
+    requires_tool_call: bool,
+) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     // El salto del tier free por el gate se cuenta una sola vez por petición y
     // ruta, aunque haya varios backends free.
     let mut free_skipped = false;
     for (slot, backend) in route.backend.iter().enumerate() {
-        if backend.is_dynamic() {
-            if state.discovery.free_quota_skip(route_idx, slot) {
-                free_skipped = true;
-            }
-            let cooldown = state.discovery.cooldown(route_idx, slot);
-            // Un candidato ligero por modelo elegible.
-            for model in state.discovery.expand(route_idx, slot).await {
-                candidates.push(
-                    Candidate::from_backend(slot, backend)
-                        .with_model(model)
-                        .with_dynamic_cooldown(cooldown),
+        match backend.kind {
+            BackendKind::CheaperInference => {
+                candidates.extend(
+                    expand_cheaperinference(state, route_idx, slot, backend, requires_tool_call)
+                        .await,
                 );
             }
-        } else {
-            candidates.push(Candidate::from_backend(slot, backend));
+            BackendKind::OpenrouterFree | BackendKind::OpenrouterPaid => {
+                if state.discovery.free_quota_skip(route_idx, slot) {
+                    free_skipped = true;
+                }
+                let cooldown = state.discovery.cooldown(route_idx, slot);
+                // Un candidato ligero por modelo elegible.
+                for model in state.discovery.expand(route_idx, slot).await {
+                    candidates.push(
+                        Candidate::from_backend(slot, backend)
+                            .with_model(model)
+                            .with_dynamic_cooldown(cooldown),
+                    );
+                }
+            }
+            BackendKind::Static => {
+                candidates.push(Candidate::from_backend(slot, backend));
+            }
         }
     }
     if free_skipped {
         state.metrics.record_free_quota_skip(route_idx);
     }
-    candidates
+
+    arbitrate_candidates(state, route, candidates)
+}
+
+/// Expande un backend `kind: cheaperinference` a sus candidatos (D1/D3).
+///
+/// Sin API key resoluble el backend se excluye con
+/// `result="missing_api_key"` **antes** de pedir el catálogo. Un fallo del
+/// catálogo no bloquea al resto de la ruta: se registra el evento de error de
+/// descubrimiento con `provider="cheaperinference"` y el backend no aporta
+/// candidatos.
+///
+/// El `base_url` del backend es el host de la API (sin prefijo); la base con
+/// `/v1` ([`crate::providers::cheaperinference::api_base`]) es la que viaja en
+/// los candidatos (`chat_url` añade el sufijo del endpoint).
+async fn expand_cheaperinference(
+    state: &AppState,
+    route_idx: usize,
+    slot: usize,
+    backend: &Backend,
+    requires_tool_call: bool,
+) -> Vec<Candidate> {
+    // CheaperInference exige API key (Bearer): sin `api_key_env` declarado o
+    // sin valor resoluble, el backend se excluye y el resto de la ruta sigue.
+    let record_missing_key = |state: &AppState| {
+        state.metrics.record_attempt(
+            route_idx,
+            slot,
+            AttemptResult::MissingApiKey,
+            Duration::ZERO,
+        );
+    };
+    let api_key = match resolve_api_key_env(backend.api_key_env.as_deref(), &backend_id(backend)) {
+        Some(Some(key)) => key,
+        // Variable declarada pero sin resolver: `resolve_api_key_env` ya avisó
+        // (único `warn` del caso), aquí solo se registra el intento.
+        None => {
+            record_missing_key(state);
+            return Vec::new();
+        }
+        // Sin `api_key_env` declarado: el backend CI no puede autenticar.
+        Some(None) => {
+            record_missing_key(state);
+            tracing::warn!(
+                backend = %backend_id(backend),
+                result = AttemptResult::MissingApiKey.label(),
+                "backend cheaperinference sin api_key_env; probando el siguiente"
+            );
+            return Vec::new();
+        }
+    };
+
+    let ttl = backend.discovery.as_ref().map_or(
+        Duration::from_millis(crate::config::DEFAULT_REFRESH_INTERVAL_MS),
+        crate::config::Discovery::refresh_interval,
+    );
+    // El catálogo se pide al host de la API; el proveedor forma la URL con
+    // `/v1` (mismo helper que la base de los candidatos y el warmup).
+    let Ok(models) = state
+        .ci_catalogs
+        .ensure(&state.client, &backend.base_url, &api_key, ttl)
+        .await
+    else {
+        // Evento de error de descubrimiento con el proveedor identificado (D1):
+        // la ruta sigue con el resto de backends.
+        tracing::warn!(
+            provider = "cheaperinference",
+            base_url = %backend.base_url,
+            "discovery: catálogo de cheaperinference no disponible"
+        );
+        return Vec::new();
+    };
+
+    let cooldown = backend.discovery.as_ref().map_or(
+        Duration::from_millis(crate::config::DEFAULT_BLACKLIST_COOLDOWN_MS),
+        crate::config::Discovery::blacklist_cooldown,
+    );
+    // Filtro como hoy: blacklist global y, si la petición exige tool call,
+    // solo candidatos con `tool_use` (D3).
+    let ids: Vec<String> = models
+        .iter()
+        .filter(|model| !requires_tool_call || model.tool_use)
+        .map(|model| model.id.clone())
+        .collect();
+    let ids = state.discovery.blacklist().retain_eligible(&ids);
+    let by_id: HashMap<&str, &crate::providers::ProviderModel> = models
+        .iter()
+        .map(|model| (model.id.as_str(), model))
+        .collect();
+
+    let api_base = crate::providers::cheaperinference::api_base(&backend.base_url);
+    ids.into_iter()
+        .filter_map(|id| {
+            let model = by_id.get(id.as_str()).copied()?;
+            Some(
+                Candidate {
+                    base_url: api_base.clone(),
+                    ..Candidate::from_backend(slot, backend)
+                }
+                .with_model(model.id.clone())
+                .with_dynamic_cooldown(Some(cooldown))
+                // Solo precios conocidos: un precio desconocido (`∞` en el
+                // catálogo) no se publica ni envenena el ledger.
+                .with_prices(known_prices(
+                    model.input_price_per_m,
+                    model.output_price_per_m,
+                )),
+            )
+        })
+        .collect()
+}
+
+/// Arbitraje de precio de los candidatos dinámicos (D3): asigna la identidad
+/// canónica de cada candidato, agrupa por ella y ordena por precio blend
+/// ascendente (`is_free` primero, desempate por orden de config), conservando
+/// cada grupo la posición de su primer candidato en el orden de expansión. Los
+/// candidatos estáticos no participan.
+fn arbitrate_candidates(
+    state: &AppState,
+    route: &Route,
+    candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
+    let aliases = state.aliases.as_ref();
+    let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
+    let mut dynamic: Vec<(usize, ArbitrationCandidate)> = Vec::new();
+    for (position, candidate) in slots.iter().enumerate() {
+        let Some(candidate) = candidate else {
+            continue;
+        };
+        if candidate.provider == crate::providers::provider_name(BackendKind::Static) {
+            continue;
+        }
+        // Precio real del candidato (CI lo trae de su catálogo; OpenRouter lo
+        // resuelve contra su snapshot). Un precio desconocido es `∞`: jamás
+        // `0`, para que no gane el grupo como «gratuito».
+        let price = candidate_price(state, candidate);
+        let (pin, pout) = price.unwrap_or((f64::INFINITY, f64::INFINITY));
+        dynamic.push((
+            position,
+            ArbitrationCandidate {
+                canonical: crate::providers::canonical_id(
+                    route.backend[candidate.slot].kind,
+                    &candidate.model,
+                    aliases,
+                ),
+                provider: candidate.provider,
+                model_id: candidate.model.clone(),
+                is_free: price == Some((0.0, 0.0)),
+                input_price_per_m: pin,
+                output_price_per_m: pout,
+                config_order: candidate.slot,
+                available: true,
+            },
+        ));
+    }
+    if dynamic.is_empty() {
+        return slots.into_iter().flatten().collect();
+    }
+
+    // Plantilla por backend de origen (`slot`): el candidato arbitrado puede
+    // provenir de otro slot (mismo canónico servido por varios proveedores), y
+    // la plantilla conserva `base_url`, cooldown y `api_key_env` reales del
+    // backend de origen.
+    let mut templates: HashMap<usize, Candidate> = HashMap::new();
+    for candidate in slots.iter().flatten() {
+        if candidate.provider == crate::providers::provider_name(BackendKind::Static) {
+            continue;
+        }
+        templates
+            .entry(candidate.slot)
+            .or_insert_with(|| candidate.clone());
+    }
+    let positions: Vec<usize> = dynamic.iter().map(|(position, _)| *position).collect();
+    let arbitrated = crate::providers::arbitrate(
+        dynamic
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect(),
+    );
+    debug_assert_eq!(
+        positions.len(),
+        arbitrated.len(),
+        "el arbitraje debe devolver un candidato por posición de entrada"
+    );
+    for (position, arbitrated) in positions.into_iter().zip(arbitrated) {
+        // El candidato arbitrado determina el backend de origen
+        // (`config_order`): un mismo canónico puede provenir de varios
+        // backends y el orden dentro del grupo los cruza.
+        let template = templates
+            .get(&arbitrated.config_order)
+            .expect("slot de origen");
+        let rebuilt = match route.backend[arbitrated.config_order].kind {
+            // CheaperInference trae el precio en su catálogo: se fija en el
+            // candidato (puede ser otro modelo del grupo, no el de la
+            // plantilla), solo si es conocido.
+            BackendKind::CheaperInference => template
+                .clone()
+                .with_model(arbitrated.model_id)
+                .with_prices(known_prices(
+                    arbitrated.input_price_per_m,
+                    arbitrated.output_price_per_m,
+                )),
+            // OpenRouter no: `candidate_price` resuelve contra el snapshot con
+            // el modelo final (`model_price`), como antes del arbitraje.
+            _ => template.clone().with_model(arbitrated.model_id),
+        };
+        slots[position] = Some(rebuilt);
+    }
+    slots.into_iter().flatten().collect()
+}
+
+/// Precio (`pin`, `pout`) si ambos lados son **conocidos** (finitos); `None`
+/// cuando el precio es desconocido, para no publicar `Infinity` en el gauge
+/// `llm_gateway_selected_model_price_usd` ni en el evento del ledger (un
+/// candidato sin precio conocido simplemente no publica precio).
+fn known_prices(pin: f64, pout: f64) -> Option<(f64, f64)> {
+    (pin.is_finite() && pout.is_finite()).then_some((pin, pout))
 }
 
 /// Marca `model` (de un backend dinámico) en la blacklist global si su respuesta
@@ -666,8 +973,9 @@ async fn route_with_failover(
     let requires_tool_call = !streaming && request_requires_tool_call(body);
     let mut no_tool_call_seen = false;
 
-    // Los backends dinámicos se expanden en su posición a modelos concretos.
-    let candidates = expand_backends(state, route_idx, route).await;
+    // Los backends dinámicos se expanden en su posición a modelos concretos y
+    // el filtro de tool call se aplica en la propia expansión (D3).
+    let candidates = expand_backends(state, route_idx, route, requires_tool_call).await;
 
     for candidate in &candidates {
         considered += 1;
@@ -797,15 +1105,17 @@ async fn route_with_failover(
                     // camino de bytes. Los precios se resuelven ahora, en el
                     // momento de la petición; tokens, `finish_reason`, latencia
                     // y coste se completan al terminar el stream.
-                    let price = state
-                        .discovery
-                        .model_price(&candidate.base_url, &candidate.model);
+                    let price = candidate_price(state, candidate);
+                    if status.is_success() {
+                        record_selected_price(state, &route.name, candidate);
+                    }
                     let event = RequestEvent {
                         event_type: REQUEST_EVENT_TYPE,
                         ts: 0,
                         request_id: request_id.to_owned(),
                         route: route.name.clone(),
                         model_id: Some(candidate.model.clone()),
+                        provider: Some(candidate.provider),
                         base_url: candidate.base_url.clone(),
                         streaming,
                         attempts,
@@ -910,15 +1220,17 @@ async fn route_with_failover(
                         // con los precios del modelo en el momento de la
                         // petición; un fallo del emisor no altera la respuesta
                         // (4.3).
-                        let price = state
-                            .discovery
-                            .model_price(&candidate.base_url, &candidate.model);
+                        let price = candidate_price(state, candidate);
+                        if status.is_success() {
+                            record_selected_price(state, &route.name, candidate);
+                        }
                         let event = RequestEvent {
                             event_type: REQUEST_EVENT_TYPE,
                             ts: crate::discovery::now_ms(),
                             request_id: request_id.to_owned(),
                             route: route.name.clone(),
                             model_id: Some(candidate.model.clone()),
+                            provider: Some(candidate.provider),
                             base_url: candidate.base_url.clone(),
                             streaming,
                             attempts,
@@ -1010,22 +1322,22 @@ async fn route_with_failover(
     // Ledger de observabilidad (#39): la petición agotó la cadena; el evento
     // etiqueta con el modelo del último intento (si lo hubo) y registra el
     // resto de campos con lo conocido: un fallo también es un dato del ledger.
-    let (model_id, base_url, price) = last.map_or((None, None, None), |candidate| {
-        let price = state
-            .discovery
-            .model_price(&candidate.base_url, &candidate.model);
-        (
-            Some(candidate.model.clone()),
-            Some(candidate.base_url.clone()),
-            price,
-        )
-    });
+    let (model_id, provider, base_url, price) =
+        last.map_or((None, None, None, None), |candidate| {
+            (
+                Some(candidate.model.clone()),
+                Some(candidate.provider),
+                Some(candidate.base_url.clone()),
+                candidate_price(state, candidate),
+            )
+        });
     let event = RequestEvent {
         event_type: REQUEST_EVENT_TYPE,
         ts: crate::discovery::now_ms(),
         request_id: request_id.to_owned(),
         route: route.name.clone(),
         model_id,
+        provider,
         base_url: base_url.unwrap_or_default(),
         streaming,
         attempts,
@@ -1609,6 +1921,9 @@ struct RequestEvent {
     route: String,
     /// Modelo del último intento; `None` si no se intentó ninguno.
     model_id: Option<String>,
+    /// Proveedor del backend del último intento (D4): `static`, `openrouter`
+    /// o `cheaperinference`; `None` si no se intentó ninguno.
+    provider: Option<&'static str>,
     /// URL base del backend que atendió la petición (o del último intento).
     base_url: String,
     /// `true` si la petición era `stream: true`.
@@ -1707,6 +2022,7 @@ fn emit_request_event(event: &RequestEvent, enabled: bool) {
             request_id = %event.request_id,
             route = %event.route,
             model_id = event.model_id,
+            provider = event.provider,
             streaming = event.streaming,
             attempts = event.attempts,
             failover = event.failover,
@@ -2046,7 +2362,7 @@ route:
             ]);
 
         let route = &state.config.route[0];
-        let candidates = expand_backends(&state, 0, route).await;
+        let candidates = expand_backends(&state, 0, route, false).await;
 
         assert_eq!(candidates.len(), 3, "estático + dos modelos del catálogo");
 
@@ -2522,7 +2838,7 @@ route:
             ]);
 
         let route = &state.config.route[0];
-        let candidates = expand_backends(&state, 0, route).await;
+        let candidates = expand_backends(&state, 0, route, false).await;
 
         assert_eq!(
             candidates
@@ -2552,7 +2868,7 @@ route:
             "el estático final es el siguiente backend"
         );
 
-        let again = expand_backends(&state, 0, route).await;
+        let again = expand_backends(&state, 0, route, false).await;
         assert_eq!(
             again[0].model, "acme/flash-a",
             "sin rotación el primer candidato es el mismo en expansiones sucesivas"
@@ -2587,7 +2903,7 @@ route:
             .seed(vec![paid_model("acme/flash-a", "0.04", 8_000)]);
 
         let route = &state.config.route[0];
-        let candidates = expand_backends(&state, 0, route).await;
+        let candidates = expand_backends(&state, 0, route, false).await;
 
         assert_eq!(
             candidates.len(),
@@ -2598,6 +2914,145 @@ route:
         assert_eq!(
             candidates[0].slot, 1,
             "la ruta sigue con el siguiente backend"
+        );
+    }
+
+    /// Auditoría: un candidato con precio **desconocido** nunca es gratuito.
+    ///
+    /// Un candidato CI sin precios (catálogo sin `pricing`) compite contra un
+    /// candidato OR con precio real en el snapshot del mismo canónico: el
+    /// conocido (más barato que ∞) gana el grupo; el desconocido no puede
+    /// colarse como `is_free` (antes entraba como `(0.0, 0.0)` y ganaba siempre).
+    #[tokio::test]
+    async fn arbitrate_candidates_unknown_price_never_wins_as_free() {
+        use super::arbitrate_candidates;
+
+        let _guard = crate::metrics::BlacklistGaugeGuard::lock();
+        let yaml = r#"
+route:
+  - name: unknown-price-test
+    backend:
+      - kind: openrouter_paid
+        base_url: "http://or.test/v1"
+        api_key_env: "OR_KEY"
+        profile: code
+        discovery:
+          refresh_interval_ms: 300000
+          allow: ["deepseek/*"]
+      - kind: cheaperinference
+        base_url: "http://ci.test"
+        api_key_env: "CI_KEY"
+"#;
+        let config: GatewayConfig = serde_saphyr::from_str(yaml).expect("config de test válida");
+        let state = AppState::new(config).expect("estado de test");
+        // Precio real de OpenRouter para el canónico compartido (por token:
+        // 1.25 USD/Mtok en ambos lados). El candidato CI no tiene precios
+        // (catálogo fallido/inválido ⇒ `prices: None`) y el snapshot no lo
+        // cubre.
+        state
+            .discovery
+            .catalog("http://or.test/v1")
+            .expect("caché del backend de pago")
+            .seed(vec![paid_model(
+                "deepseek/deepseek-v3.1",
+                "0.00000125",
+                128_000,
+            )]);
+
+        let route = &state.config.route[0];
+        let or_candidate = Candidate::from_backend(0, &route.backend[0])
+            .with_model("deepseek/deepseek-v3.1".to_owned());
+        let ci_candidate =
+            Candidate::from_backend(1, &route.backend[1]).with_model("deepseek-v3.1".to_owned());
+        assert!(
+            ci_candidate.prices.is_none(),
+            "precondición: el candidato CI llega sin precio conocido"
+        );
+
+        let arbitrated = arbitrate_candidates(&state, route, vec![or_candidate, ci_candidate]);
+
+        assert_eq!(
+            arbitrated.len(),
+            2,
+            "el grupo canónico `deepseek-v3.1` mantiene sus dos candidatos"
+        );
+        assert_eq!(
+            arbitrated[0].model, "deepseek/deepseek-v3.1",
+            "el candidato con precio conocido gana el grupo; el desconocido nunca es gratuito"
+        );
+        assert_eq!(arbitrated[1].model, "deepseek-v3.1");
+        assert!(
+            arbitrated[1].prices.is_none(),
+            "el candidato con precio desconocido no publica un precio inventado"
+        );
+    }
+
+    /// Auditoría: los grupos mixtos OR+CI arbitran por el precio real de cada
+    /// proveedor. OR primero en la config pero más caro; CI más barato gana el
+    /// grupo natural (canónico `deepseek-v3.1` en ambos, sin aliases).
+    #[tokio::test]
+    async fn arbitrate_candidates_mixed_group_serves_cheaper_provider_first() {
+        use super::arbitrate_candidates;
+
+        let _guard = crate::metrics::BlacklistGaugeGuard::lock();
+        let yaml = r#"
+route:
+  - name: mixed-price-test
+    backend:
+      - kind: openrouter_paid
+        base_url: "http://or.test/v1"
+        api_key_env: "OR_KEY"
+        profile: code
+        discovery:
+          refresh_interval_ms: 300000
+          allow: ["deepseek/*"]
+      - kind: cheaperinference
+        base_url: "http://ci.test"
+        api_key_env: "CI_KEY"
+"#;
+        let config: GatewayConfig = serde_saphyr::from_str(yaml).expect("config de test válida");
+        let state = AppState::new(config).expect("estado de test");
+        state
+            .discovery
+            .catalog("http://or.test/v1")
+            .expect("caché del backend de pago")
+            .seed(vec![paid_model(
+                "deepseek/deepseek-v3.1",
+                "0.00000125",
+                128_000,
+            )]);
+
+        let route = &state.config.route[0];
+        // El candidato CI trae el precio efectivo de su catálogo (0.8125/1.625
+        // USD/Mtok); el OR lo resuelve el snapshot (1.25/2.5 USD/Mtok).
+        let or_candidate = Candidate::from_backend(0, &route.backend[0])
+            .with_model("deepseek/deepseek-v3.1".to_owned());
+        let ci_candidate = Candidate::from_backend(1, &route.backend[1])
+            .with_model("deepseek-v3.1".to_owned())
+            .with_prices(Some((0.8125, 1.625)));
+
+        let arbitrated = arbitrate_candidates(&state, route, vec![or_candidate, ci_candidate]);
+
+        assert_eq!(
+            arbitrated
+                .iter()
+                .map(|candidate| candidate.model.as_str())
+                .collect::<Vec<_>>(),
+            ["deepseek-v3.1", "deepseek/deepseek-v3.1"],
+            "el más barato (CI) primero, el OR de pago como fallback inmediato"
+        );
+        assert_eq!(
+            arbitrated[0].slot, 1,
+            "el ganador proviene del slot de CI aunque OR vaya primero en la config"
+        );
+        assert_eq!(
+            arbitrated[0].prices,
+            Some((0.8125, 1.625)),
+            "el candidato reconstruido conserva el precio del modelo arbitrado"
+        );
+        assert_eq!(
+            arbitrated[1].prices, None,
+            "el OR resuelve su precio contra el snapshot en el momento de servir"
         );
     }
 
@@ -2924,6 +3379,7 @@ route:
             request_id: "req-test-1".to_owned(),
             route: "code".to_owned(),
             model_id: Some("acme/flash-a".to_owned()),
+            provider: Some("openrouter"),
             base_url: "http://localhost:11434/v1".to_owned(),
             streaming: false,
             attempts: 1,
