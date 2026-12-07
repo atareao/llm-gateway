@@ -1013,6 +1013,7 @@ mod tests {
             model_aliases: None,
             budget: None,
             notificaciones: None,
+            free_gate: crate::config::FreeGate::default(),
             route: vec![Route {
                 name: route_name.to_owned(),
                 backend: vec![Backend {
@@ -1310,6 +1311,7 @@ mod tests {
             model_aliases: None,
             budget: None,
             notificaciones: None,
+            free_gate: crate::config::FreeGate::default(),
             route: vec![Route {
                 name: "discovery-metrics".to_owned(),
                 backend: vec![Backend {
@@ -1328,6 +1330,7 @@ mod tests {
                         quota_poll_interval_ms: 60_000,
                         allow: Vec::new(),
                         reselect_interval_ms: 14_400_000,
+                        eligibility: None,
                         min_price_delta: 0.20,
                         rotation: false,
                     }),

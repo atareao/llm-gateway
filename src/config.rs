@@ -1,6 +1,6 @@
 //! Carga y validación de la configuración de rutas del gateway (YAML).
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -30,6 +30,106 @@ pub const DEFAULT_MIN_PRICE_DELTA: f64 = 0.20;
 /// Tope por defecto del cuerpo de la petición (32 MiB).
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
+/// Contexto mínimo por defecto de los criterios de elegibilidad (128 k tokens).
+pub const DEFAULT_ELIGIBILITY_MIN_CONTEXT: u32 = 128_000;
+
+/// Proveedores con tier free conocidos por el gate dinámico: los únicos
+/// nombres válidos en `free_gate.free_priority`.
+pub const FREE_GATE_PROVIDERS: &[&str] = &["openrouter", "cheaperinference"];
+
+/// Valor por defecto de `free_gate.eligibility.capabilities` (`[tool_use]`):
+/// preserva el comportamiento previo (free y paid exigían tool-calling) y el
+/// `text` queda implícito según la spec.
+fn default_capabilities() -> Vec<Capability> {
+    vec![Capability::ToolUse]
+}
+
+/// Valor por defecto de `eligibility.min_context`
+/// ([`DEFAULT_ELIGIBILITY_MIN_CONTEXT`]).
+fn default_eligibility_min_context() -> u32 {
+    DEFAULT_ELIGIBILITY_MIN_CONTEXT
+}
+
+/// Capacidad declarable de un modelo en los criterios de elegibilidad.
+///
+/// `text` es implícito: todo candidato del catálogo de chat es de texto, y
+/// declararlo solo tiene efecto documental (excluye `speech`/`transcription`
+/// por construcción del catálogo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Modelo de texto (implícito; excluye speech/transcription).
+    Text,
+    /// Llamadas a herramientas (`tools`+`tool_choice` en OpenRouter;
+    /// `tool-use` en CheaperInference).
+    ToolUse,
+    /// Streaming SSE.
+    Streaming,
+    /// Salida estructurada (JSON schema).
+    StructuredOutput,
+    /// Razonamiento explícito.
+    Reasoning,
+}
+
+impl Capability {
+    /// Etiqueta estable de la capacidad, para métricas y errores.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::ToolUse => "tool_use",
+            Self::Streaming => "streaming",
+            Self::StructuredOutput => "structured_output",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
+/// Criterios de elegibilidad (change `add-dynamic-free-gate`): filtros de
+/// exclusión aplicables a **todos** los candidatos (free y paid, de todos los
+/// proveedores dinámicos).
+///
+/// Se declaran a nivel global (`free_gate.eligibility`) con override por
+/// backend (`discovery.eligibility`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eligibility {
+    /// Capacidades que el modelo SHALL declarar todas. `text` es implícito.
+    #[serde(default = "default_capabilities")]
+    pub capabilities: Vec<Capability>,
+    /// Contexto mínimo (en tokens) declarado por el modelo.
+    #[serde(default = "default_eligibility_min_context")]
+    pub min_context: u32,
+    /// Excluir ids inestables (`*-alpha`, `*-beta`, `*-preview`,
+    /// `*-experimental`). Por defecto `false`.
+    #[serde(default)]
+    pub exclude_unstable: bool,
+}
+
+impl Default for Eligibility {
+    fn default() -> Self {
+        Self {
+            capabilities: default_capabilities(),
+            min_context: default_eligibility_min_context(),
+            exclude_unstable: false,
+        }
+    }
+}
+
+/// Bloque del gate free dinámico: prioridad explícita de proveedores free y
+/// criterios de elegibilidad globales. Ausente en el YAML ⇒ defaults
+/// ([`FreeGate::default`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FreeGate {
+    /// Lista ordenada de proveedores del tier free: fija el orden de consumo
+    /// del free, independiente del orden de los backends en la ruta. Un
+    /// proveedor de la lista sin backend en la ruta se ignora. Vacía ⇒ sin
+    /// reordenación por proveedor (empata el orden de config).
+    #[serde(default)]
+    pub free_priority: Vec<String>,
+    /// Criterios de elegibilidad globales.
+    #[serde(default)]
+    pub eligibility: Eligibility,
+}
+
 /// Configuración completa del gateway.
 #[derive(Debug, Deserialize)]
 pub struct GatewayConfig {
@@ -50,6 +150,11 @@ pub struct GatewayConfig {
     /// Notificaciones de escritorio y eventos notificables; ausente ⇒
     /// defaults (canal activo, todos los eventos activos).
     pub notificaciones: Option<Notificaciones>,
+    /// Gate free dinámico (change `add-dynamic-free-gate`): prioridad de
+    /// proveedores free y criterios de elegibilidad globales. Ausente ⇒
+    /// defaults.
+    #[serde(default)]
+    pub free_gate: FreeGate,
 }
 
 /// Límites del gateway.
@@ -437,6 +542,10 @@ pub struct Discovery {
     /// recupera el reparto de carga round-robin.
     #[serde(default)]
     pub rotation: bool,
+    /// Override por backend de los criterios de elegibilidad globales
+    /// (`free_gate.eligibility`). Ausente ⇒ se aplican los globales.
+    #[serde(default)]
+    pub eligibility: Option<Eligibility>,
 }
 
 /// Reclasificaciones manuales aplicadas a la heurística de clasificación.
@@ -584,6 +693,8 @@ fn validate(config: &GatewayConfig) -> Result<()> {
         );
     }
 
+    validate_free_gate(&config.free_gate)?;
+
     // D2: un slug cualificado (`<proveedor>:<slug>`) solo puede declararse en
     // una entrada de `model_aliases`.
     if let Some(aliases) = &config.model_aliases {
@@ -664,6 +775,17 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                                 backend.label()
                             );
                         }
+                        if let Some(eligibility) = &discovery.eligibility {
+                            validate_eligibility(eligibility, "discovery.eligibility").map_err(
+                                |err| {
+                                    anyhow::anyhow!(
+                                        "config: la ruta '{}' backend '{}': {err}",
+                                        route.name,
+                                        backend.label()
+                                    )
+                                },
+                            )?;
+                        }
                     }
 
                     let effective_ttl = backend
@@ -719,6 +841,40 @@ fn validate(config: &GatewayConfig) -> Result<()> {
         validate_otlp(otlp)?;
     }
 
+    Ok(())
+}
+
+/// Valida el bloque `free_gate`: los proveedores de `free_priority` deben ser
+/// conocidos ([`FREE_GATE_PROVIDERS`], sin duplicados) y los criterios de
+/// elegibilidad (globales y overrides por backend) deben tener `min_context`
+/// mayor que 0.
+fn validate_free_gate(free_gate: &FreeGate) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for provider in &free_gate.free_priority {
+        let name = provider.trim();
+        if !FREE_GATE_PROVIDERS.contains(&name) {
+            bail!(
+                "config: free_gate.free_priority contiene el proveedor desconocido '{name}'; válidos: {}",
+                FREE_GATE_PROVIDERS.join(", ")
+            );
+        }
+        if !seen.insert(name) {
+            bail!(
+                "config: free_gate.free_priority declara '{name}' más de una vez; la prioridad debe ser una lista sin duplicados"
+            );
+        }
+    }
+    validate_eligibility(&free_gate.eligibility, "free_gate.eligibility")
+        .map_err(|err| anyhow::anyhow!("config: {err}"))?;
+    Ok(())
+}
+
+/// Valida unos criterios de elegibilidad: `min_context` mayor que 0. El
+/// mensaje no lleva prefijo: cada llamante añade el suyo.
+fn validate_eligibility(eligibility: &Eligibility, origin: &str) -> Result<()> {
+    if eligibility.min_context == 0 {
+        bail!("{origin}.min_context = 0; debe ser mayor que 0");
+    }
     Ok(())
 }
 
@@ -819,9 +975,9 @@ mod tests {
     use std::io::Write;
 
     use super::{
-        BackendKind, DEFAULT_BLACKLIST_COOLDOWN_MS, DEFAULT_MIN_PRICE_DELTA,
-        DEFAULT_QUOTA_POLL_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_RESELECT_INTERVAL_MS,
-        Notificaciones, OnExceed, Profile, load,
+        BackendKind, Capability, DEFAULT_BLACKLIST_COOLDOWN_MS, DEFAULT_ELIGIBILITY_MIN_CONTEXT,
+        DEFAULT_MIN_PRICE_DELTA, DEFAULT_QUOTA_POLL_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS,
+        DEFAULT_RESELECT_INTERVAL_MS, Notificaciones, OnExceed, Profile, load,
     };
 
     fn write_temp(contents: &str) -> tempfile::NamedTempFile {
@@ -1611,6 +1767,128 @@ route:
         assert!(notificaciones.eventos.lifecycle);
         assert!(notificaciones.eventos.provider_change);
         assert!(notificaciones.eventos.tier_change);
+    }
+
+    /// YAML con un bloque `free_gate` dado y una ruta dinámica mínima.
+    fn free_gate_yaml(free_gate: &str) -> String {
+        format!(
+            r#"
+{free_gate}
+route:
+  - name: free-gate
+    backend:
+      - kind: openrouter_free
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery: {{}}
+"#
+        )
+    }
+
+    /// Scenario: `free_gate` ausente toma los defaults (sin prioridad,
+    /// criterios por defecto con min_context 128k).
+    #[test]
+    fn free_gate_absent_takes_defaults() {
+        let file = write_temp(&free_gate_yaml(""));
+
+        let config = load(file.path()).expect("sin bloque free_gate debe cargar");
+
+        assert!(
+            config.free_gate.free_priority.is_empty(),
+            "sin free_priority declarada la lista es vacía"
+        );
+        assert_eq!(
+            config.free_gate.eligibility.min_context, DEFAULT_ELIGIBILITY_MIN_CONTEXT,
+            "min_context por defecto 128000"
+        );
+        assert_eq!(
+            config.free_gate.eligibility.capabilities,
+            vec![Capability::ToolUse],
+            "capabilities por defecto: tool_use (comportamiento previo)"
+        );
+        assert!(!config.free_gate.eligibility.exclude_unstable);
+    }
+
+    /// Scenario: `free_priority` válida se conserva en el orden declarado.
+    #[test]
+    fn free_gate_free_priority_parses_in_order() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  free_priority:\n    - \"openrouter\"\n    - \"cheaperinference\"",
+        ));
+
+        let config = load(file.path()).expect("free_priority válida debe cargar");
+
+        assert_eq!(
+            config.free_gate.free_priority,
+            vec!["openrouter".to_owned(), "cheaperinference".to_owned()],
+            "el orden declarado se conserva"
+        );
+    }
+
+    /// Scenario: proveedor desconocido en `free_priority` se rechaza.
+    #[test]
+    fn free_gate_rejects_unknown_free_priority_provider() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  free_priority:\n    - \"acme\"",
+        ));
+
+        let err = load(file.path()).expect_err("proveedor desconocido debe fallar");
+        assert!(
+            err.to_string().contains("free_priority"),
+            "el error debe señalar free_priority: {err}"
+        );
+    }
+
+    /// Scenario: `free_priority` con duplicados se rechaza.
+    #[test]
+    fn free_gate_rejects_duplicated_free_priority_provider() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  free_priority:\n    - \"openrouter\"\n    - \"openrouter\"",
+        ));
+
+        let err = load(file.path()).expect_err("duplicado debe fallar");
+        assert!(
+            err.to_string().contains("openrouter"),
+            "el error debe señalar el duplicado: {err}"
+        );
+    }
+
+    /// Scenario: `free_gate.eligibility.min_context: 0` se rechaza.
+    #[test]
+    fn free_gate_rejects_zero_min_context() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  eligibility:\n    min_context: 0",
+        ));
+
+        let err = load(file.path()).expect_err("min_context 0 debe fallar");
+        assert!(
+            err.to_string().contains("min_context"),
+            "el error debe señalar min_context: {err}"
+        );
+    }
+
+    /// Scenario: override por backend con `min_context: 0` se rechaza.
+    #[test]
+    fn free_gate_rejects_zero_min_context_override() {
+        let file = write_temp(
+            r#"
+route:
+  - name: free-gate
+    backend:
+      - kind: openrouter_free
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          eligibility:
+            min_context: 0
+"#,
+        );
+
+        let err = load(file.path()).expect_err("override con min_context 0 debe fallar");
+        assert!(
+            err.to_string().contains("min_context"),
+            "el error debe señalar min_context: {err}"
+        );
     }
 }
 
