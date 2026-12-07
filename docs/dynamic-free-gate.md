@@ -88,7 +88,8 @@ CheaperInference.
 
 ### Tier free por candidato
 
-- CheaperInference: la marca `is_free` de su catálogo (10 de 717 modelos).
+- CheaperInference: la marca `is_free` de su catálogo (10 de 717 modelos), que
+  puede venir del sufijo `:free` aunque el precio no sea `0`.
 - OpenRouter: precio **0 estricto en ambos lados** (`prompt` y `completion`).
 
 El arbitraje agrupa por identidad canónica (natural o vía `model_aliases`) y

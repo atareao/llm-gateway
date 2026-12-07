@@ -165,8 +165,10 @@ pub fn evaluate(
 pub fn is_unstable_id(id: &str) -> bool {
     const UNSTABLE_SEGMENTS: [&str; 4] = ["alpha", "beta", "preview", "experimental"];
     // Sin vendor (todo antes del primer `/`) y sin sufijo de variante (`:tag`).
-    let bare = id.split('/').next_back().unwrap_or(id);
-    let bare = bare.split(':').next().unwrap_or(bare);
+    // `rsplit_once`/`split_once` evitan los `unwrap_or` muertos: `split` siempre
+    // rinde al menos un segmento.
+    let bare = id.rsplit_once('/').map_or(id, |(_, bare)| bare);
+    let bare = bare.split_once(':').map_or(bare, |(bare, _)| bare);
     bare.split('-')
         .any(|segment| UNSTABLE_SEGMENTS.contains(&segment))
 }

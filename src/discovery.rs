@@ -1256,6 +1256,17 @@ fn free_eligible_models(
                 None => Some(model.clone()),
             }
         })
+        // Precio conocido obligatorio (change `add-dynamic-free-gate`), el
+        // mismo criterio que la expansión de CheaperInference: un precio
+        // desconocido (`∞`, no parseable) excluye al candidato —nunca se
+        // degrada a `∞` para intentarlo el último.
+        .filter(|model| match price_per_token(model) {
+            Some(_) => true,
+            None => {
+                metrics.record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
+                false
+            }
+        })
         .collect()
 }
 

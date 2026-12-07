@@ -77,8 +77,9 @@ latencia reciente, y a igualdad, mayor contexto y menor blend.
 ### Requirement: Tier free por proveedor
 
 Un candidato SHALL considerarse de tier free si su catálogo lo marca (`is_free`
-en CheaperInference; precio `0` en ambos precios en OpenRouter) y cumple los
-criterios de elegibilidad globales.
+en CheaperInference —el catálogo también lo marca por sufijo `:free`, aunque el
+precio no sea `0`—; precio `0` estricto en ambos precios en OpenRouter) y cumple
+los criterios de elegibilidad globales.
 
 #### Scenario: candidato free del catálogo
 - Given un catálogo con un modelo `is_free: true` que cumple los criterios
@@ -142,16 +143,23 @@ proveedor de `free_priority` ofrece ese modelo en free con cuota disponible.
 ### Requirement: Blacklist persistente (global)
 
 El gateway SHALL mantener una blacklist persistente en disco de modelos que no
-cumplen las funcionalidades/características exigidas, aplicable a **todos los
-tiers y proveedores**. La clave SHALL ser `proveedor + modelo`. Un modelo en la
-blacklist persistente SHALL excluirse de futuras selecciones hasta su limpieza
-manual. SHALL ser independiente de la blacklist transitoria por cooldown
-(429/5xx), que conserva su comportamiento.
+cumplen las funcionalidades/características exigidas, aplicable a los
+**candidatos dinámicos** (free y paid) de todos los proveedores; los backends
+estáticos quedan **fuera**: no se marcan ni se excluyen por ella (marcar un
+backend estático dejaría la ruta sin salida). La clave SHALL ser
+`proveedor + modelo`. Un modelo en la blacklist persistente SHALL excluirse de
+futuras selecciones hasta su limpieza manual. SHALL ser independiente de la
+blacklist transitoria por cooldown (429/5xx), que conserva su comportamiento.
 
 #### Scenario: modelo marcado por capacidad incumplida
 - Given una petición que exige `tool_use` y un modelo que declara cumplirla pero falla en runtime
 - When se detecta el fallo de capacidad
 - Then el modelo se añade a la blacklist persistente con clave proveedor+modelo
+
+#### Scenario: un backend estático no se excluye
+- Given una entrada de la blacklist persistente cuyo `(proveedor, modelo)` coincide con un backend estático de la ruta
+- When se expande la ruta
+- Then el backend estático no se excluye por la blacklist persistente
 
 #### Scenario: exclusión persistente tras reinicio
 - Given un modelo en la blacklist persistente

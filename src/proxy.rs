@@ -860,8 +860,9 @@ fn arbitrate_candidates(
         }
         // Precio real del candidato (CI lo trae de su catálogo; OpenRouter lo
         // resuelve contra su snapshot). Un precio desconocido EXCLUYE al
-        // candidato (change `add-dynamic-free-gate`: precio conocido
-        // obligatorio); ya no se degrada a `∞` para intentarlo el último.
+        // candidato dinámico (change `add-dynamic-free-gate`: precio conocido
+        // obligatorio): no se degrada a `∞` para intentarlo el último ni se
+        // reinserta después en su posición de expansión.
         let Some(price) = candidate_price(state, candidate) else {
             state
                 .metrics
@@ -888,7 +889,16 @@ fn arbitrate_candidates(
         ));
     }
     if dynamic.is_empty() {
-        return slots.into_iter().flatten().collect();
+        // Sin dinámicos con precio conocido no hay arbitraje: los estáticos
+        // conservan su orden de expansión y los dinámicos (excluidos arriba por
+        // precio desconocido) no reaparecen.
+        return slots
+            .into_iter()
+            .flatten()
+            .filter(|candidate| {
+                candidate.provider == crate::providers::provider_name(BackendKind::Static)
+            })
+            .collect();
     }
 
     // Orden de consumo global (change `add-dynamic-free-gate`): los grupos con
@@ -938,7 +948,14 @@ fn arbitrate_candidates(
             .entry(candidate.canonical.as_str())
             .or_insert(*position);
     }
-    paid_part.sort_by_key(|candidate| group_first[&*candidate.canonical]);
+    // Defensivo: todo candidato de pago salió de `dynamic`, así que su canónico
+    // está en `group_first`; el fallback manda el grupo al final sin panicar.
+    paid_part.sort_by_key(|candidate| {
+        group_first
+            .get(candidate.canonical.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
 
     // Plantilla por backend de origen (`slot`): el candidato arbitrado puede
     // provenir de otro slot (mismo canónico servido por varios proveedores), y
@@ -978,7 +995,9 @@ fn arbitrate_candidates(
     // detrás, los estáticos y los grupos de pago en su orden de expansión. Los
     // candidatos de pago arbitrados se reescriben sobre las posiciones de pago
     // de menor a mayor índice, de modo que el orden final respeta el orden de
-    // consumo aunque el pago no fuera el último en la config.
+    // consumo aunque el pago no fuera el último en la config. Un candidato
+    // dinámico excluido por precio desconocido no reaparece: solo los
+    // estáticos conservan su posición original.
     let mut paid_by_position: HashMap<usize, Candidate> = paid_positions
         .into_iter()
         .zip(paid_part.iter().map(&rebuild))
@@ -991,8 +1010,12 @@ fn arbitrate_candidates(
         }
         if let Some(rebuilt) = paid_by_position.remove(&position) {
             final_candidates.push(rebuilt);
-        } else if let Some(original) = candidate {
-            // Estático o dinámico con precio desconocido: orden de expansión.
+        } else if let Some(original) = candidate
+            && original.provider == crate::providers::provider_name(BackendKind::Static)
+        {
+            // Solo los estáticos conservan su posición: un dinámico que no fue
+            // free ni pago fue excluido arriba (precio desconocido) y no
+            // vuelve a la lista.
             final_candidates.push(original);
         }
     }
@@ -3259,14 +3282,123 @@ route:
         );
     }
 
-    /// Auditoría: un candidato con precio **desconocido** nunca es gratuito.
+    /// Scenario «precio desconocido excluye» (change `add-dynamic-free-gate`)
+    /// en la expansión OpenRouter: un modelo free con precio no parseable en el
+    /// snapshot no genera candidato (antes llegaba al arbitraje y se
+    /// reinsertaba en su posición de expansión) y su exclusión se contabiliza
+    /// con `candidate_exclusions{reason="unknown_price"}`.
+    #[tokio::test]
+    async fn expand_backends_excludes_openrouter_free_with_unknown_price() {
+        let _guard = crate::metrics::BlacklistGaugeGuard::lock();
+        let yaml = r#"
+route:
+  - name: unknown-price-expand-test
+    backend:
+      - kind: openrouter_free
+        base_url: "http://unknown-price.test/v1"
+        api_key_env: "UP_KEY"
+        profile: code
+        discovery:
+          refresh_interval_ms: 300000
+"#;
+        let config: GatewayConfig = serde_saphyr::from_str(yaml).expect("config de test válida");
+        let state = AppState::new(config).expect("estado de test");
+        state
+            .discovery
+            .catalog("http://unknown-price.test/v1")
+            .expect("caché del backend free")
+            .seed(vec![
+                eligible_model("acme/known:free", 200_000),
+                ModelEntry {
+                    pricing: Some(Pricing {
+                        prompt: Some(json!("∞")),
+                        completion: Some(json!("∞")),
+                    }),
+                    ..eligible_model("acme/unknown:free", 200_000)
+                },
+            ]);
+
+        let route = &state.config.route[0];
+        let candidates = expand_backends(&state, 0, route, false, None).await;
+
+        assert_eq!(
+            candidates.len(),
+            1,
+            "solo el modelo con precio conocido aporta candidato"
+        );
+        assert_eq!(candidates[0].model, "acme/known:free");
+
+        let text = state.metrics.render();
+        let unknown = text
+            .lines()
+            .find(|line| {
+                line.starts_with("llm_gateway_candidate_exclusions_total")
+                    && line.contains(r#"reason="unknown_price""#)
+            })
+            .expect("serie de exclusiones por precio desconocido");
+        assert_ne!(
+            series_value(unknown),
+            "0",
+            "la exclusión se contabiliza:\n{text}"
+        );
+    }
+
+    /// Variante del scenario «precio desconocido excluye» con **solo** ese
+    /// modelo dinámico en la ruta: sin dinámicos con precio conocido no hay
+    /// arbitraje y la ruta no aporta candidatos free (antes la salida temprana
+    /// lo reinsertaba en su posición de expansión). El estático se conserva.
+    #[tokio::test]
+    async fn expand_backends_returns_only_statics_when_only_unknown_price() {
+        let _guard = crate::metrics::BlacklistGaugeGuard::lock();
+        let yaml = r#"
+route:
+  - name: only-unknown-price-test
+    backend:
+      - kind: openrouter_free
+        base_url: "http://only-unknown.test/v1"
+        api_key_env: "OU_KEY"
+        profile: code
+        discovery:
+          refresh_interval_ms: 300000
+      - base_url: "http://static.test/v1"
+        model: "local/final"
+"#;
+        let config: GatewayConfig = serde_saphyr::from_str(yaml).expect("config de test válida");
+        let state = AppState::new(config).expect("estado de test");
+        state
+            .discovery
+            .catalog("http://only-unknown.test/v1")
+            .expect("caché del backend free")
+            .seed(vec![ModelEntry {
+                pricing: Some(Pricing {
+                    prompt: Some(json!("∞")),
+                    completion: Some(json!("∞")),
+                }),
+                ..eligible_model("acme/unknown:free", 200_000)
+            }]);
+
+        let route = &state.config.route[0];
+        let candidates = expand_backends(&state, 0, route, false, None).await;
+
+        assert_eq!(
+            candidates.len(),
+            1,
+            "solo queda el estático: el free con precio desconocido se excluye"
+        );
+        assert_eq!(candidates[0].model, "local/final");
+    }
+
+    /// Auditoría: un candidato con precio **desconocido** queda fuera.
     ///
     /// Un candidato CI sin precios (catálogo sin `pricing`) compite contra un
     /// candidato OR con precio real en el snapshot del mismo canónico: el
-    /// conocido (más barato que ∞) gana el grupo; el desconocido no puede
-    /// colarse como `is_free` (antes entraba como `(0.0, 0.0)` y ganaba siempre).
+    /// desconocido se EXCLUYE del resultado (change `add-dynamic-free-gate`:
+    /// precio conocido obligatorio) y su exclusión se contabiliza con
+    /// `candidate_exclusions{reason="unknown_price"}`. Antes entraba como
+    /// `(0.0, 0.0)` y ganaba siempre; después se degradaba a `∞` para
+    /// intentarlo el último y se reinsertaba en su posición de expansión.
     #[tokio::test]
-    async fn arbitrate_candidates_unknown_price_never_wins_as_free() {
+    async fn arbitrate_candidates_excludes_unknown_price_candidate() {
         use super::arbitrate_candidates;
 
         let _guard = crate::metrics::BlacklistGaugeGuard::lock();
@@ -3315,17 +3447,26 @@ route:
 
         assert_eq!(
             arbitrated.len(),
-            2,
-            "el grupo canónico `deepseek-v3.1` mantiene sus dos candidatos"
+            1,
+            "el candidato con precio desconocido se excluye del arbitraje"
         );
         assert_eq!(
             arbitrated[0].model, "deepseek/deepseek-v3.1",
-            "el candidato con precio conocido gana el grupo; el desconocido nunca es gratuito"
+            "queda el candidato con precio conocido"
         );
-        assert_eq!(arbitrated[1].model, "deepseek-v3.1");
-        assert!(
-            arbitrated[1].prices.is_none(),
-            "el candidato con precio desconocido no publica un precio inventado"
+
+        let text = state.metrics.render();
+        let unknown = text
+            .lines()
+            .find(|line| {
+                line.starts_with("llm_gateway_candidate_exclusions_total")
+                    && line.contains(r#"reason="unknown_price""#)
+            })
+            .expect("serie de exclusiones por precio desconocido");
+        assert_ne!(
+            series_value(unknown),
+            "0",
+            "la exclusión se contabiliza:\n{text}"
         );
     }
 

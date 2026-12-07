@@ -89,21 +89,28 @@ impl PersistentBlacklist {
     /// instante, sin duplicar la entrada (y sin repetir el aviso del journal:
     /// el modelo ya está excluido, solo se refresca la entrada).
     pub fn mark(&self, provider: &str, model: &str, reason: &str) {
-        let entry = Entry {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            reason: reason.to_owned(),
-            marked_at_ms: crate::discovery::now_ms(),
-        };
-        let (size, inserted) = {
+        let inserted = {
             let mut entries = self.write();
+            // `provider`/`model` se materializan una sola vez, como clave del
+            // mapa: la entrada nueva los deriva de la clave y un re-marca no
+            // los reasigna (ya son la clave).
             let inserted = match entries.entry((provider.to_owned(), model.to_owned())) {
                 std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                    *occupied.get_mut() = entry;
+                    let entry = occupied.get_mut();
+                    entry.reason = reason.to_owned();
+                    entry.marked_at_ms = crate::discovery::now_ms();
                     false
                 }
                 std::collections::hash_map::Entry::Vacant(vacant) => {
-                    vacant.insert(entry);
+                    // La clave ya materializada alimenta la entrada nueva:
+                    // `provider`/`model` se poseen una sola vez por marca.
+                    let (provider, model) = vacant.key().clone();
+                    vacant.insert(Entry {
+                        provider,
+                        model,
+                        reason: reason.to_owned(),
+                        marked_at_ms: crate::discovery::now_ms(),
+                    });
                     true
                 }
             };
@@ -114,9 +121,11 @@ impl PersistentBlacklist {
             if let Some(path) = &self.path {
                 persist_entries(path, &entries);
             }
-            (entries.len(), inserted)
+            // El gauge también, bajo el mismo lock de escritura: el contrato de
+            // `set_persistent_blacklist_size` exige llamadas serializadas.
+            self.metrics.set_persistent_blacklist_size(entries.len());
+            inserted
         };
-        self.metrics.set_persistent_blacklist_size(size);
         if inserted {
             tracing::warn!(
                 provider,
