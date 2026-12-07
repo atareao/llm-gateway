@@ -36,6 +36,7 @@ tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
 opentelemetry-http = "0.33"
 base64 = "0.22"
+jiff = "1.1.0"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

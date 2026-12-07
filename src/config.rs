@@ -45,6 +45,8 @@ pub struct GatewayConfig {
     /// entrada; la validación rechaza los duplicados al arrancar.
     #[serde(default)]
     pub model_aliases: Option<HashMap<String, Vec<String>>>,
+    /// Watchdog de presupuesto diario; ausente ⇒ watchdog desactivado.
+    pub budget: Option<Budget>,
 }
 
 /// Límites del gateway.
@@ -69,6 +71,49 @@ impl Default for Limits {
             max_request_bytes: default_max_request_bytes(),
         }
     }
+}
+
+/// Watchdog de presupuesto diario (change `add-budget-watchdog`).
+///
+/// Acumula el coste de las peticiones atendidas por proveedor remoto y
+/// reacciona al superar [`Budget::daily_usd`]. La ausencia del bloque
+/// `budget` en el YAML desactiva el watchdog por completo.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Budget {
+    /// Umbral de gasto diario en USD. Su presencia activa el watchdog; la
+    /// validación exige un número finito mayor que 0.
+    pub daily_usd: f64,
+    /// Reacción al superar el umbral; por defecto [`OnExceed::Log`].
+    #[serde(default)]
+    pub on_exceed: OnExceed,
+    /// Snapshot del acumulador a disco para sobrevivir reinicios a mitad de
+    /// día. Por defecto `true`.
+    #[serde(default = "default_true")]
+    pub persist: bool,
+}
+
+/// Reacción del watchdog al superar el umbral diario de gasto.
+///
+/// Son aditivas en la práctica: el WARN del journal se emite siempre; `notify`
+/// añade la notificación de escritorio y `degrade` añade el HTTP 429 a las
+/// rutas remotas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnExceed {
+    /// WARN en el journal cada 60 s (default).
+    #[default]
+    Log,
+    /// WARN + una notificación de escritorio por cada cruce del umbral.
+    Notify,
+    /// WARN + HTTP 429 a las peticiones cuya resolución enrute a proveedor
+    /// remoto; las que resuelvan a inferencia local se siguen atendiendo.
+    Degrade,
+}
+
+/// Valor por defecto de los flags booleanos opcionales (`true`): las claves
+/// ausentes habilitan el comportamiento.
+fn default_true() -> bool {
+    true
 }
 
 impl GatewayConfig {
@@ -710,7 +755,7 @@ mod tests {
     use super::{
         BackendKind, DEFAULT_BLACKLIST_COOLDOWN_MS, DEFAULT_MIN_PRICE_DELTA,
         DEFAULT_QUOTA_POLL_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_RESELECT_INTERVAL_MS,
-        Profile, load,
+        OnExceed, Profile, load,
     };
 
     fn write_temp(contents: &str) -> tempfile::NamedTempFile {
@@ -1313,6 +1358,94 @@ route:
 
         assert!(message.contains("mech-code"), "message: {message}");
         assert!(message.contains("min_price_delta"), "message: {message}");
+    }
+
+    /// YAML mínimo con el bloque `budget` indicado.
+    fn budget_yaml(budget: &str) -> String {
+        format!(
+            r#"
+route:
+  - name: mech-writer
+    backend:
+      - base_url: "http://localhost:11434/v1"
+        model: "qwen2.5:7b-instruct"
+{budget}
+"#
+        )
+    }
+
+    /// Scenario: bloque `budget` completo se deserializa tal cual.
+    #[test]
+    fn budget_block_is_parsed() {
+        let file = write_temp(&budget_yaml(
+            "budget:\n  daily_usd: 5.0\n  on_exceed: degrade\n  persist: false",
+        ));
+
+        let config = load(file.path()).expect("un `budget` válido debe cargar");
+        let budget = config.budget.expect("el bloque budget debe estar");
+
+        assert_eq!(budget.daily_usd, 5.0);
+        assert_eq!(budget.on_exceed, OnExceed::Degrade);
+        assert!(!budget.persist);
+    }
+
+    /// Scenario: claves ausentes de `budget` toman sus defaults (`log`, `true`).
+    #[test]
+    fn budget_block_defaults_to_log_and_persist() {
+        let file = write_temp(&budget_yaml("budget:\n  daily_usd: 2.5"));
+
+        let config = load(file.path()).expect("un `budget` mínimo debe cargar");
+        let budget = config.budget.expect("el bloque budget debe estar");
+
+        assert_eq!(budget.daily_usd, 2.5);
+        assert_eq!(budget.on_exceed, OnExceed::Log, "default `log`");
+        assert!(budget.persist, "default `persist: true`");
+    }
+
+    /// Scenario: sin clave `budget` el watchdog queda desactivado.
+    #[test]
+    fn budget_absent_means_watchdog_disabled() {
+        let file = write_temp(&budget_yaml(""));
+
+        let config = load(file.path()).expect("sin `budget` debe cargar");
+        assert!(config.budget.is_none(), "sin bloque budget no hay watchdog");
+    }
+
+    /// Scenario: `daily_usd` no positivo se rechaza en la validación.
+    #[test]
+    fn budget_non_positive_daily_usd_is_rejected() {
+        for daily in ["0.0", "-1.5"] {
+            let file = write_temp(&budget_yaml(&format!("budget:\n  daily_usd: {daily}")));
+            let err = load(file.path()).expect_err(&format!("daily_usd={daily} debe rechazarse"));
+            assert!(
+                err.to_string().contains("budget.daily_usd"),
+                "el mensaje debe nombrar la clave: {err}"
+            );
+        }
+    }
+
+    /// Scenario: `daily_usd` no finito (`inf`) se rechaza.
+    #[test]
+    fn budget_non_finite_daily_usd_is_rejected() {
+        let file = write_temp(&budget_yaml("budget:\n  daily_usd: .inf"));
+
+        assert!(
+            load(file.path()).is_err(),
+            "un umbral infinito debe rechazarse"
+        );
+    }
+
+    /// Scenario: `on_exceed` con valor desconocido se rechaza al parsear.
+    #[test]
+    fn budget_unknown_on_exceed_is_rejected() {
+        let file = write_temp(&budget_yaml(
+            "budget:\n  daily_usd: 5.0\n  on_exceed: explode",
+        ));
+
+        assert!(
+            load(file.path()).is_err(),
+            "on_exceed desconocido debe rechazarse"
+        );
     }
 }
 

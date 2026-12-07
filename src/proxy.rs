@@ -139,6 +139,11 @@ pub struct AppState {
     /// Tabla de aliases `model_aliases` construida al arrancar (D2); `None`
     /// si la config no declara el bloque.
     pub aliases: Option<crate::providers::AliasTable>,
+    /// Watchdog de presupuesto diario; `None` sin bloque `budget` en la config.
+    pub budget: Option<Arc<crate::budget::BudgetWatchdog>>,
+    /// Ranura del notificador de escritorio: vacía hasta que el binario
+    /// instala el notificador real (`notify-send`); los tests inyectan dobles.
+    pub notifier: crate::notify::NotifierSlot,
 }
 
 impl AppState {
@@ -173,6 +178,15 @@ impl AppState {
             }
         });
 
+        let notifier = crate::notify::NotifierSlot::default();
+        let budget = config.budget.as_ref().map(|budget| {
+            crate::budget::BudgetWatchdog::system(
+                budget.clone(),
+                notifier.clone(),
+                Arc::clone(&metrics),
+            )
+        });
+
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -180,6 +194,8 @@ impl AppState {
             discovery,
             ci_catalogs: CiCatalogs::default(),
             aliases,
+            budget,
+            notifier,
         })
     }
 }

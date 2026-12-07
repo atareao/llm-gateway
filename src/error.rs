@@ -40,6 +40,13 @@ pub enum AppError {
         "request body exceeds the configured limit of {limit} bytes; raise limits.max_request_bytes"
     )]
     PayloadTooLarge { limit: usize },
+
+    /// El presupuesto diario está agotado (`budget.on_exceed: degrade`) y la
+    /// petición resolvería a un proveedor remoto; las locales siguen pasando.
+    #[error(
+        "daily budget exhausted: {spent:.4} USD spent of {daily} USD limit; remote routes are degraded until tomorrow"
+    )]
+    BudgetExceeded { spent: f64, daily: f64 },
 }
 
 impl IntoResponse for AppError {
@@ -65,6 +72,11 @@ impl IntoResponse for AppError {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
                 "payload_too_large",
+            ),
+            AppError::BudgetExceeded { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "insufficient_quota",
+                "budget_exceeded",
             ),
         };
 

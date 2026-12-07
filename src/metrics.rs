@@ -226,6 +226,20 @@ pub struct Metrics {
     /// **No** se pre-registra: la lista curada y sus precios solo se conocen
     /// con el primer snapshot del catálogo.
     allowlist_price: Gauge<f64>,
+    /// Gasto acumulado del día en proveedores remotos, en USD, del watchdog
+    /// de presupuesto (`gateway_budget_spent_usd`).
+    ///
+    /// `None` ⇒ sin bloque `budget` en la config: el watchdog está desactivado
+    /// y no se emite ninguna serie.
+    budget_spent: Option<Gauge<f64>>,
+    /// Presupuesto diario restante, en USD (`gateway_budget_remaining_usd`):
+    /// `max(0, daily_usd - gasto)`.
+    ///
+    /// `None` ⇒ igual que [`Metrics::budget_spent`].
+    budget_remaining: Option<Gauge<f64>>,
+    /// Umbral diario del watchdog (`budget.daily_usd`), para computar el
+    /// restante; `None` ⇒ watchdog desactivado.
+    budget_daily: Option<f64>,
     /// Último tamaño de blacklist publicado en el gauge. Arranca en 0, que es
     /// lo que deja el pre-registro de [`Metrics::new`]; así una blacklist vacía
     /// no reescribe el gauge en cada acceso.
@@ -450,6 +464,29 @@ impl Metrics {
                 "Precio blend (0.75·pin + 0.25·pout, USD/Mtok) de cada modelo de la lista curada.",
             )
             .build();
+        // Watchdog de presupuesto (change `add-budget-watchdog`): solo con
+        // bloque `budget` en la config; sin él, ni instrumentos ni series.
+        let budget_daily = config.budget.as_ref().map(|budget| budget.daily_usd);
+        let (budget_spent, budget_remaining) = if budget_daily.is_some() {
+            (
+                Some(
+                    meter
+                        .f64_gauge("gateway_budget_spent_usd")
+                        .with_description("Gasto acumulado del día en proveedores remotos (USD).")
+                        .build(),
+                ),
+                Some(
+                    meter
+                        .f64_gauge("gateway_budget_remaining_usd")
+                        .with_description(
+                            "Presupuesto diario restante (USD): max(0, daily_usd - gasto).",
+                        )
+                        .build(),
+                ),
+            )
+        } else {
+            (None, None)
+        };
 
         let error_kinds = std::array::from_fn(|index| {
             vec![KeyValue::new("kind", GLOBAL_OUTCOMES[index].label())]
@@ -576,6 +613,24 @@ impl Metrics {
         #[cfg(not(test))]
         discovery_blacklist.record(0, &[]);
 
+        // Pre-registro de los gauges de presupuesto: con el watchdog activo
+        // ambas series existen desde el primer scrape. El patrón `try_lock` es
+        // el del gauge de blacklist: los gauges sin etiquetas son globales y
+        // en tests varias instancias de `Metrics` comparten serie.
+        if let Some(remaining) = budget_daily {
+            #[cfg(test)]
+            {
+                let already_locked = HOLDS_BLACKLIST_GAUGE_LOCK.with(std::cell::Cell::get);
+                if already_locked {
+                    Self::preregister_budget(&budget_spent, &budget_remaining, remaining);
+                } else if let Ok(_guard) = BLACKLIST_GAUGE_LOCK.try_lock() {
+                    Self::preregister_budget(&budget_spent, &budget_remaining, remaining);
+                }
+            }
+            #[cfg(not(test))]
+            Self::preregister_budget(&budget_spent, &budget_remaining, remaining);
+        }
+
         Self {
             requests,
             request_duration,
@@ -599,9 +654,39 @@ impl Metrics {
             model_selection,
             selected_price,
             allowlist_price,
+            budget_spent,
+            budget_remaining,
+            budget_daily,
             blacklist_size: AtomicUsize::new(0),
             #[cfg(test)]
             blacklist_size_updates: AtomicUsize::new(0),
+        }
+    }
+
+    /// Emite las series de presupuesto en su valor inicial: gasto 0 y
+    /// restante igual al umbral diario.
+    fn preregister_budget(spent: &Option<Gauge<f64>>, remaining: &Option<Gauge<f64>>, daily: f64) {
+        if let Some(spent) = spent {
+            spent.record(0.0, &[]);
+        }
+        if let Some(remaining) = remaining {
+            remaining.record(daily, &[]);
+        }
+    }
+
+    /// Publica el estado del watchdog de presupuesto en sus gauges.
+    ///
+    /// El restante se satura a 0 (`max(0, daily_usd - spent)`). Sin watchdog
+    /// activo (sin bloque `budget`) es un no-op: las series no existen.
+    pub fn set_budget(&self, spent: f64) {
+        let Some(daily) = self.budget_daily else {
+            return;
+        };
+        if let Some(gauge) = &self.budget_spent {
+            gauge.record(spent, &[]);
+        }
+        if let Some(gauge) = &self.budget_remaining {
+            gauge.record((daily - spent).max(0.0), &[]);
         }
     }
 
@@ -916,6 +1001,7 @@ mod tests {
     fn config(route_name: &str, warmup: bool) -> GatewayConfig {
         GatewayConfig {
             model_aliases: None,
+            budget: None,
             route: vec![Route {
                 name: route_name.to_owned(),
                 backend: vec![Backend {
@@ -1211,6 +1297,7 @@ mod tests {
     fn dynamic_config(base_url: &str) -> GatewayConfig {
         GatewayConfig {
             model_aliases: None,
+            budget: None,
             route: vec![Route {
                 name: "discovery-metrics".to_owned(),
                 backend: vec![Backend {
