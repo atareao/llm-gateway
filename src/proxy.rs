@@ -144,6 +144,10 @@ pub struct AppState {
     /// Ranura del notificador de escritorio: vacía hasta que el binario
     /// instala el notificador real (`notify-send`); los tests inyectan dobles.
     pub notifier: crate::notify::NotifierSlot,
+    /// Notificador de eventos (`notificaciones.eventos`): observa lo que se
+    /// atiende con éxito y notifica cambios de modelo/proveedor/tier sobre la
+    /// misma ranura [`AppState::notifier`].
+    pub event_notifier: Arc<crate::notify::EventNotifier>,
 }
 
 impl AppState {
@@ -186,6 +190,14 @@ impl AppState {
                 Arc::clone(&metrics),
             )
         });
+        // Toggles del bloque `notificaciones.eventos`; sin bloque, todos los
+        // eventos activos (`Notificaciones::default`).
+        let eventos = config
+            .notificaciones
+            .as_ref()
+            .map(|n| n.eventos.clone())
+            .unwrap_or_default();
+        let event_notifier = Arc::new(crate::notify::EventNotifier::new(notifier.clone(), eventos));
 
         Ok(Self {
             config: Arc::new(config),
@@ -196,6 +208,7 @@ impl AppState {
             aliases,
             budget,
             notifier,
+            event_notifier,
         })
     }
 }
@@ -1182,6 +1195,8 @@ async fn route_with_failover(
                             metrics: Arc::clone(&state.metrics),
                             events: state.config.ledger_events_enabled(),
                             budget: state.budget.clone(),
+                            notifier: Arc::clone(&state.event_notifier),
+                            free_tier: candidate.free_tier,
                         }),
                     ));
                 }
@@ -1300,6 +1315,18 @@ async fn route_with_failover(
                         // remota con coste conocido (la local no gasta).
                         if let Some(budget) = &state.budget {
                             budget.accumulate_event(event.provider, event.cost_usd);
+                        }
+                        // Notificaciones de eventos (issue #80): solo la
+                        // atención con éxito alimenta el estado; el primer
+                        // avistamiento de la ruta fija la línea base sin
+                        // notificar.
+                        if status.is_success() {
+                            state.event_notifier.on_served(
+                                &route.name,
+                                event.model_id.as_deref().unwrap_or_default(),
+                                event.provider.unwrap_or_default(),
+                                candidate.free_tier,
+                            );
                         }
                         // Métricas del ledger (#39, Grupo 5): los contadores de
                         // tokens y coste se alimentan de los mismos datos que
@@ -2116,6 +2143,11 @@ struct RequestSink {
     /// Watchdog de presupuesto: acumula el coste al fin real del stream,
     /// junto con la emisión del evento; `None` sin bloque `budget`.
     budget: Option<Arc<crate::budget::BudgetWatchdog>>,
+    /// Notificador de eventos (`notificaciones.eventos`): registra la
+    /// atención con éxito al fin real del stream.
+    notifier: Arc<crate::notify::EventNotifier>,
+    /// `true` si el candidato que atendió salía del tier free.
+    free_tier: bool,
 }
 
 impl RequestSink {
@@ -2138,6 +2170,16 @@ impl RequestSink {
         // solo si el proveedor es remoto y el coste es conocido.
         if let Some(budget) = &self.budget {
             budget.accumulate_event(self.event.provider, self.event.cost_usd);
+        }
+        // Notificaciones de eventos (issue #80): el outcome se fijó al
+        // enrutado; solo el éxito alimenta el estado del notificador.
+        if self.event.outcome == Outcome::Success.label() {
+            self.notifier.on_served(
+                &self.event.route,
+                self.event.model_id.as_deref().unwrap_or_default(),
+                self.event.provider.unwrap_or_default(),
+                self.free_tier,
+            );
         }
         // Métricas del ledger (#39, Grupo 5): mismos datos que el evento.
         if let Some(model) = self.event.model_id.as_deref() {
@@ -2278,6 +2320,15 @@ mod tests {
     use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
     use serde_json::json;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    /// Notificador de eventos sin canal instalado: las notificaciones se
+    /// descartan en silencio (los tests del sink no llegan al escritorio).
+    fn test_event_notifier() -> std::sync::Arc<crate::notify::EventNotifier> {
+        std::sync::Arc::new(crate::notify::EventNotifier::new(
+            crate::notify::NotifierSlot::default(),
+            crate::config::Eventos::default(),
+        ))
+    }
 
     /// Modelo elegible (free + tool-calling) para precargar un catálogo.
     fn eligible_model(id: &str, context_length: u32) -> ModelEntry {
@@ -3668,6 +3719,8 @@ route:
                 metrics: ledger_metrics(),
                 events: true,
                 budget: None,
+                notifier: test_event_notifier(),
+                free_tier: false,
             }),
         );
 
@@ -3846,6 +3899,8 @@ route:
             metrics,
             events: true,
             budget: None,
+            notifier: test_event_notifier(),
+            free_tier: false,
         }
     }
 

@@ -70,11 +70,9 @@ impl NotifierSlot {
 
 /// Ventana de coalescing de los cambios de eventos: un flapping de catálogo
 /// no debe generar una lluvia de notificaciones de escritorio.
-#[allow(dead_code)] // RED: se usa desde GREEN (register/tick)
 pub(crate) const EVENT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Decisión del tracker al registrar un cambio dentro de su ventana.
-#[allow(dead_code)] // RED: `Individual` se construye desde GREEN
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ChangeDecision {
     /// Primer cambio de la ventana: notificación individual.
@@ -84,7 +82,6 @@ pub(crate) enum ChangeDecision {
 }
 
 /// Resumen de la ventana al expirar, para componer la notificación agregada.
-#[allow(dead_code)] // RED: se construye desde GREEN
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WindowSummary {
     /// Cambios registrados en la ventana (incluido el primero, que salió
@@ -95,7 +92,6 @@ pub(crate) struct WindowSummary {
 }
 
 /// Ventana abierta de un [`ChangeTracker`].
-#[allow(dead_code)] // RED: se construye desde GREEN
 #[derive(Debug)]
 struct Window {
     /// Instante de apertura de la ventana.
@@ -115,7 +111,6 @@ struct Window {
 ///
 /// Lógica pura: el tiempo entra como argumento (`Instant`), así que los tests
 /// lo controlan sin relojes ni esperas.
-#[allow(dead_code)] // RED: `window` se usa desde GREEN
 #[derive(Debug, Default)]
 pub(crate) struct ChangeTracker {
     /// Ventana abierta, si la hay.
@@ -124,10 +119,27 @@ pub(crate) struct ChangeTracker {
 
 impl ChangeTracker {
     /// Registra un cambio en el instante `now`.
-    #[allow(dead_code)] // RED: se usa desde GREEN
     pub(crate) fn register(&mut self, now: Instant, change: impl Into<String>) -> ChangeDecision {
-        let _ = (now, change);
-        // RED: sin lógica todavía (TDD).
+        let change = change.into();
+        let expired_or_absent = match self.window.as_ref() {
+            Some(window) => elapsed(window.start, now) >= EVENT_WINDOW,
+            None => true,
+        };
+        if expired_or_absent {
+            // Ventana nueva: el primer cambio sale como notificación
+            // individual. Una ventana vencida sin tick previo se sustituye
+            // aquí (autocuración si el ticker dejara de correr).
+            self.window = Some(Window {
+                start: now,
+                changes: 1,
+                last: change,
+            });
+            return ChangeDecision::Individual;
+        }
+        if let Some(window) = self.window.as_mut() {
+            window.changes += 1;
+            window.last = change;
+        }
         ChangeDecision::Counted
     }
 
@@ -136,12 +148,26 @@ impl ChangeTracker {
     /// Devuelve el agregado solo si la ventana está vencida y registró más
     /// de un cambio (con uno solo la individual ya salió). El `tick` resetea
     /// la ventana vencida aunque no toque notificar.
-    #[allow(dead_code)] // RED: se usa desde GREEN
     pub(crate) fn tick(&mut self, now: Instant) -> Option<WindowSummary> {
-        let _ = now;
-        // RED: sin lógica todavía (TDD).
-        None
+        let expired = self
+            .window
+            .as_ref()
+            .is_some_and(|window| elapsed(window.start, now) >= EVENT_WINDOW);
+        if !expired {
+            return None;
+        }
+        let summary = self.window.take().map(|window| WindowSummary {
+            changes: window.changes,
+            last: window.last,
+        });
+        summary.filter(|summary| summary.changes > 1)
     }
+}
+
+/// Tiempo transcurrido desde `start` hasta `now` (0 si el reloj retrocediera:
+/// los `Instant` son monótonos, pero el trato defensivo es gratuito).
+fn elapsed(start: Instant, now: Instant) -> Duration {
+    now.checked_duration_since(start).unwrap_or_default()
 }
 
 /// Evento del ciclo de vida del gateway.
@@ -154,7 +180,6 @@ pub enum LifecycleEvent {
 }
 
 /// Estado del [`EventNotifier`]: línea base por ruta y trackers por evento.
-#[allow(dead_code)] // RED: se llena desde GREEN
 struct NotifierState {
     /// Último estado servido por ruta (modelo, proveedor y tier).
     served: HashMap<String, ServedState>,
@@ -167,7 +192,6 @@ struct NotifierState {
 }
 
 /// Último estado conocido de una ruta, para detectar cambios.
-#[allow(dead_code)] // RED: se construye desde GREEN
 struct ServedState {
     /// Modelo que atendió la última petición exitosa.
     model: String,
@@ -185,13 +209,10 @@ struct ServedState {
 /// no llenar el escritorio cuando el catálogo flapea.
 pub struct EventNotifier {
     /// Canal de notificaciones (los tests inyectan dobles aquí).
-    #[allow(dead_code)] // RED: se usa desde GREEN
     slot: NotifierSlot,
     /// Toggles del bloque `notificaciones.eventos`.
-    #[allow(dead_code)] // RED: se usa desde GREEN
     toggles: Eventos,
     /// Línea base por ruta y trackers, protegida por `Mutex` sin `await`.
-    #[allow(dead_code)] // RED: se usa desde GREEN
     state: Mutex<NotifierState>,
 }
 
@@ -226,8 +247,71 @@ impl EventNotifier {
         provider: &str,
         free_tier: bool,
     ) {
-        let _ = (now, route, model, provider, free_tier);
-        // RED: sin lógica todavía (TDD).
+        let outgoing = {
+            let mut state = self.lock();
+            let Some(ServedState {
+                model: previous_model,
+                provider: previous_provider,
+                free_tier: previous_free_tier,
+            }) = state.served.get(route)
+            else {
+                // Primer avistamiento de la ruta: fija la línea base sin
+                // notificar (no hay nada que cambiar).
+                state.served.insert(
+                    route.to_owned(),
+                    ServedState {
+                        model: model.to_owned(),
+                        provider: provider.to_owned(),
+                        free_tier,
+                    },
+                );
+                return;
+            };
+            let previous_model = previous_model.clone();
+            let previous_provider = previous_provider.clone();
+            let previous_free_tier = *previous_free_tier;
+
+            let mut outgoing = Vec::new();
+            if previous_model != model && self.toggles.model_change {
+                let change =
+                    format!("cambio de modelo en la ruta '{route}': {previous_model} → {model}");
+                if state.model.register(now, change.clone()) == ChangeDecision::Individual {
+                    outgoing.push(change);
+                }
+            }
+            if previous_provider != provider && self.toggles.provider_change {
+                let change = format!(
+                    "cambio de proveedor en la ruta '{route}': {previous_provider} → {provider}"
+                );
+                if state.provider.register(now, change.clone()) == ChangeDecision::Individual {
+                    outgoing.push(change);
+                }
+            }
+            if previous_free_tier != free_tier && self.toggles.tier_change {
+                let change = format!(
+                    "cambio de tier en la ruta '{route}': {} → {}",
+                    tier_label(previous_free_tier),
+                    tier_label(free_tier),
+                );
+                if state.tier.register(now, change.clone()) == ChangeDecision::Individual {
+                    outgoing.push(change);
+                }
+            }
+            // La línea base se actualiza aunque el evento esté silenciado por
+            // toggle: el estado real del gateway no depende de qué se notifica.
+            state.served.insert(
+                route.to_owned(),
+                ServedState {
+                    model: model.to_owned(),
+                    provider: provider.to_owned(),
+                    free_tier,
+                },
+            );
+            outgoing
+        };
+        for body in outgoing {
+            self.slot.notify("llm-gateway", &body);
+        }
     }
 
     /// Procesa la expiración de las ventanas de coalescing; `main` lo llama
@@ -238,22 +322,55 @@ impl EventNotifier {
 
     /// [`EventNotifier::tick`] con tiempo explícito (tests).
     pub(crate) fn tick_at(&self, now: Instant) {
-        let _ = now;
-        // RED: sin lógica todavía (TDD).
+        let outgoing = {
+            let mut state = self.lock();
+            // Reborrow del guard: los tres préstamos mutables afectan a
+            // campos distintos de la estructura, no al guard completo.
+            let state = &mut *state;
+            let mut outgoing = Vec::new();
+            for (kind, tracker) in [
+                ("modelo", &mut state.model),
+                ("proveedor", &mut state.provider),
+                ("tier", &mut state.tier),
+            ] {
+                if let Some(summary) = tracker.tick(now) {
+                    outgoing.push(format!(
+                        "{kind}: {} cambios en los últimos {} s; último: {}",
+                        summary.changes,
+                        EVENT_WINDOW.as_secs(),
+                        summary.last
+                    ));
+                }
+            }
+            outgoing
+        };
+        for body in outgoing {
+            self.slot.notify("llm-gateway", &body);
+        }
     }
 
     /// Notifica un evento del ciclo de vida (`eventos.lifecycle`).
     pub fn on_lifecycle(&self, event: LifecycleEvent) {
-        let _ = event;
-        // RED: sin lógica todavía (TDD).
+        if !self.toggles.lifecycle {
+            return;
+        }
+        let body = match event {
+            LifecycleEvent::Started(addr) => format!("gateway escuchando en {addr}"),
+            LifecycleEvent::Stopped => "gateway detenido".to_owned(),
+        };
+        self.slot.notify("llm-gateway", &body);
     }
 
-    #[allow(dead_code)] // RED: se usa desde GREEN
     fn lock(&self) -> MutexGuard<'_, NotifierState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// Etiqueta del tier para el cuerpo de la notificación.
+fn tier_label(free_tier: bool) -> &'static str {
+    if free_tier { "free" } else { "pago" }
 }
 
 /// Notificador real de escritorio: binario `notify-send` (libnotify) lanzado
@@ -266,7 +383,6 @@ impl EventNotifier {
 /// garantizan); fuera de él la notificación se descarta con un log.
 pub struct NotifySend {
     /// Programa a lanzar: `notify-send` del sistema o binario explícito.
-    #[allow(dead_code)] // RED: se usa desde GREEN
     program: PathBuf,
 }
 
@@ -279,7 +395,7 @@ impl NotifySend {
     }
 
     /// Notificador con binario explícito (tests: fake lento o grabador).
-    #[allow(dead_code)] // RED: se usa desde GREEN (test de no-latencia)
+    #[cfg(test)]
     pub(crate) fn with_program(program: PathBuf) -> Self {
         Self { program }
     }
@@ -287,8 +403,50 @@ impl NotifySend {
 
 impl DesktopNotifier for NotifySend {
     fn notify(&self, title: &str, body: &str) {
-        let _ = (title, body);
-        // RED: sin spawn todavía (TDD).
+        // Fire-and-forget: `tokio::process` exige un runtime tokio (handlers y
+        // `main` lo garantizan); fuera de él la notificación se descarta con
+        // un log, sin pánico.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::debug!(title = %title, "notificación descartada: sin runtime tokio");
+            return;
+        };
+        let program = self.program.clone();
+        let title = title.to_owned();
+        let body = body.to_owned();
+        // La tarea vive en background: la petición que origina la notificación
+        // no espera al binario. Cualquier fallo (binario ausente, sin sesión
+        // D-Bus, headless…) solo se registra, nunca se propaga.
+        handle.spawn(async move {
+            match tokio::process::Command::new(&program)
+                .arg("-a")
+                .arg("llm-gateway")
+                .arg(&title)
+                .arg(&body)
+                .output()
+                .await
+            {
+                Ok(output) if output.status.success() => {
+                    tracing::debug!(
+                        program = %program.display(),
+                        "notificación de escritorio enviada"
+                    );
+                }
+                Ok(output) => {
+                    tracing::warn!(
+                        program = %program.display(),
+                        status = %output.status,
+                        "notify-send terminó con error; la notificación puede no haberse mostrado"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        program = %program.display(),
+                        error = %err,
+                        "no se pudo lanzar el binario de notificaciones"
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -484,8 +642,11 @@ mod tests {
     #[test]
     fn provider_change_notifies_individual() {
         let (notifier, fake) = notifier(toggles_all_on());
-        notifier.on_served_at(t0(), "code", "qwen2.5:7b-instruct", "static", false);
-        notifier.on_served_at(t0(), "code", "acme/two", "openrouter", false);
+        // Mismo modelo en ambos proveedores: el fixture solo cambia la
+        // dimensión proveedor (las tres son independientes; cambiar también
+        // el modelo dispararía su propia notificación).
+        notifier.on_served_at(t0(), "code", "acme/one", "static", false);
+        notifier.on_served_at(t0(), "code", "acme/one", "openrouter", false);
 
         let sent = fake.sent.lock().expect("lock fake notifier");
         assert_eq!(sent.len(), 1, "un cambio de proveedor: {sent:?}");
