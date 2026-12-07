@@ -314,6 +314,26 @@ persistencia.
 
 ## Follow-ups
 
+Hallazgos de la auditoría de `@rust-reviewer` previa al merge (no bloqueantes;
+quedan anotados para triaje posterior):
+
+- **#3 — E/S bajo lock**: la escritura de la blacklist persistente hace el
+  `rename` dentro del lock de escritura (serializa renames, patrón del
+  snapshot del presupuesto); evaluar mover la E/S fuera del lock.
+- **#4 — Índice O(entradas×modelos)**: los recorridos lineales sobre el
+  catálogo en cada expansión (p. ej. `by_id`) crecen con entradas×modelos;
+  considerar un índice/rejilla precalculada en el refresco.
+- **#5 — Estimación síncrona en executor**: `estimate_request_tokens` corre
+  en el runtime de axum; si el coste creciera, mover a `spawn_blocking`.
+- **#8 — Hueco de observabilidad en paid**: las métricas del gate cubren el
+  tier free; el camino de pago no publica el mismo detalle.
+- **#9 — Nota destacada del cambio de orden**: el arbitraje puede alterar el
+  orden de los estáticos respecto a versiones previas; añadir nota destacada
+  en README/changelog al publicar.
+- **Nits restantes de la auditoría (#10, #11, #12, #14)**: menores, pendientes
+  de triaje sobre el informe del reviewer (el nit #13 — `min_context` legacy
+  ignorado en silencio con `discovery.eligibility` — quedó resuelto con un
+  `tracing::warn!` en la carga de config).
 - El orden por preferencia (implicit-caching, salud, latencia) **no se aplica a
   `expand_paid`**: los candidatos de pago conservan el orden de expansión y el
   arbitraje por precio dentro del grupo.
