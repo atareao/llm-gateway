@@ -19,5 +19,5 @@
 
 ## 4. Docs y cierre
 - [x] 4.1 `docs/budget-watchdog.md` + entrada en README (tabla config).
-- [ ] 4.2 Despliegue en el gateway local con `daily_usd: 5.0` y verificación.
-- [ ] 4.3 `openspec archive` tras el merge.
+- [x] 4.2 Despliegue en el gateway local con `daily_usd: 5.0` y verificación.
+- [x] 4.3 `openspec archive` tras el merge.
