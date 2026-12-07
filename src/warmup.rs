@@ -91,9 +91,18 @@ async fn warmup_request(
     };
 
     let payload = body_for_backend(&warmup_body(model), backend_cfg);
+    // Base de la petición: CheaperInference declara el host sin prefijo y la
+    // API vive bajo `/v1` (mismo helper que la expansión); el resto de
+    // backends usa la `base_url` tal cual (ya incluye `/v1`).
+    let api_base = match backend_cfg.kind {
+        crate::config::BackendKind::CheaperInference => {
+            crate::providers::cheaperinference::api_base(&backend_cfg.base_url)
+        }
+        _ => backend_cfg.base_url.clone(),
+    };
     let mut request = state
         .client
-        .post(chat_url(&backend_cfg.base_url))
+        .post(chat_url(&api_base))
         .json(&payload)
         .timeout(timeout);
     if let Some(key) = api_key {

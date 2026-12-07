@@ -88,9 +88,9 @@ pub struct Pricing {
 
 /// Cuerpo de `GET /models`.
 #[derive(Debug, Deserialize)]
-struct ModelsResponse {
+pub(crate) struct ModelsResponse {
     #[serde(default)]
-    data: Vec<ModelEntry>,
+    pub(crate) data: Vec<ModelEntry>,
 }
 
 /// Error del descubrimiento del catálogo.
@@ -105,6 +105,10 @@ pub enum DiscoveryError {
     /// No se pudo decodificar el cuerpo del catálogo.
     #[error("no se pudo decodificar el catálogo: {0}")]
     Decode(#[source] reqwest::Error),
+    /// El cuerpo del catálogo no tiene la forma esperada (parser del
+    /// proveedor).
+    #[error("el catálogo tiene un cuerpo inválido: {0}")]
+    Body(String),
 }
 
 /// URL del endpoint de catálogo a partir de la `base_url` (que incluye `/v1`).
@@ -169,23 +173,7 @@ pub async fn fetch_catalog(
     base_url: &str,
     timeout: Duration,
 ) -> Result<Vec<ModelEntry>, DiscoveryError> {
-    let response = client
-        .get(models_url(base_url))
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(DiscoveryError::Transport)?;
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(DiscoveryError::Status(status.as_u16()));
-    }
-
-    let body = response
-        .json::<ModelsResponse>()
-        .await
-        .map_err(DiscoveryError::Decode)?;
-    Ok(body.data)
+    crate::providers::openrouter::fetch_models(client, base_url, timeout).await
 }
 
 /// URL del endpoint de clave a partir de la `base_url` (que incluye `/v1`).
@@ -416,6 +404,15 @@ impl CatalogCache {
                 self.cached()
             }
         }
+    }
+
+    /// Espera, sin lanzar un fetch propio, a que termine un refresco en vuelo.
+    ///
+    /// Lo usa el ticker cuando su `try_lock` perdió contra un refresco
+    /// on-demand: el snapshot de ese refresco es igual de válido para publicar
+    /// los gauges de precio.
+    async fn wait_refresh(&self) {
+        let _guard = self.refresh_lock.lock().await;
     }
 
     /// Refresca el catálogo desde el upstream.
@@ -889,7 +886,13 @@ fn selection_event(
 fn emit_selection_events(metrics: &Metrics, events: &[SelectionEvent], enabled: bool) {
     for event in events {
         metrics.record_model_selection(&event.route, event.reason);
-        metrics.set_selected_model_price(&event.route, &event.model_id, event.pin, event.pout);
+        metrics.set_selected_model_price(
+            &event.route,
+            &event.model_id,
+            "openrouter",
+            event.pin,
+            event.pout,
+        );
         if !enabled {
             continue;
         }
@@ -1373,6 +1376,7 @@ impl Registry {
                 self.metrics.set_selected_model_price(
                     self.route_name(*route_idx),
                     &selection.model,
+                    "openrouter",
                     Some(pin),
                     Some(pout),
                 );
@@ -1395,8 +1399,11 @@ impl Registry {
                     // Del catálogo (USD por token) a USD/Mtok, la unidad de los
                     // eventos y gauges del ledger.
                     let (pin, pout) = (TOKENS_PER_MILLION * pin, TOKENS_PER_MILLION * pout);
-                    self.metrics
-                        .set_allowlist_price(&model.id, blend_parts(pin, pout));
+                    self.metrics.set_allowlist_price(
+                        &model.id,
+                        "openrouter",
+                        blend_parts(pin, pout),
+                    );
                 }
             }
         }
@@ -1810,8 +1817,13 @@ impl Registry {
                 loop {
                     ticker.tick().await;
                     // Pasa por el mismo guardián que el refresco on-demand para
-                    // no solapar dos fetches de `/models`.
-                    cache.refresh_guarded().await;
+                    // no solapar dos fetches de `/models`. Si el tick compite
+                    // con un refresco on-demand (la primera petición), espera a
+                    // que termine: publicar con la caché aún vacía dejaría los
+                    // gauges sin serie hasta el siguiente tick.
+                    if !cache.refresh_guarded().await {
+                        cache.wait_refresh().await;
+                    }
                     // Gauges de precio del ledger (#39, Grupo 5).
                     this.publish_price_gauges(&base_url);
                 }
