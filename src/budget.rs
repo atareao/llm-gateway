@@ -491,6 +491,7 @@ mod tests {
                 on_exceed: OnExceed::Log,
                 persist: false,
             }),
+            notificaciones: None,
         };
         Arc::new(Metrics::new(&config))
     }

@@ -1002,6 +1002,7 @@ mod tests {
         GatewayConfig {
             model_aliases: None,
             budget: None,
+            notificaciones: None,
             route: vec![Route {
                 name: route_name.to_owned(),
                 backend: vec![Backend {
@@ -1298,6 +1299,7 @@ mod tests {
         GatewayConfig {
             model_aliases: None,
             budget: None,
+            notificaciones: None,
             route: vec![Route {
                 name: "discovery-metrics".to_owned(),
                 backend: vec![Backend {

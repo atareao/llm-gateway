@@ -47,6 +47,9 @@ pub struct GatewayConfig {
     pub model_aliases: Option<HashMap<String, Vec<String>>>,
     /// Watchdog de presupuesto diario; ausente ⇒ watchdog desactivado.
     pub budget: Option<Budget>,
+    /// Notificaciones de escritorio y eventos notificables; ausente ⇒
+    /// defaults (canal activo, todos los eventos activos).
+    pub notificaciones: Option<Notificaciones>,
 }
 
 /// Límites del gateway.
@@ -108,6 +111,57 @@ pub enum OnExceed {
     /// WARN + HTTP 429 a las peticiones cuya resolución enrute a proveedor
     /// remoto; las que resuelvan a inferencia local se siguen atendiendo.
     Degrade,
+}
+
+/// Canal de notificaciones de escritorio y eventos notificables (bloque
+/// `notificaciones`). Ausente ⇒ [`Notificaciones::default`]: canal activo y
+/// todos los eventos activos.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Notificaciones {
+    /// Notificaciones de escritorio (`notify-send`); `false` no instala el
+    /// canal y silencia todos los eventos. Por defecto `true`.
+    #[serde(default = "default_true")]
+    pub desktop: bool,
+    /// Qué eventos se notifican; cada clave ausente es `true`.
+    #[serde(default)]
+    pub eventos: Eventos,
+}
+
+impl Default for Notificaciones {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            eventos: Eventos::default(),
+        }
+    }
+}
+
+/// Eventos notificables del gateway; cada clave ausente es `true`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eventos {
+    /// Arranque y parada ordenada del gateway.
+    #[serde(default = "default_true")]
+    pub lifecycle: bool,
+    /// Cambio del modelo que atiende una ruta.
+    #[serde(default = "default_true")]
+    pub model_change: bool,
+    /// Cambio del proveedor que atiende una ruta.
+    #[serde(default = "default_true")]
+    pub provider_change: bool,
+    /// Cambio de tier (`openrouter_free` ↔ resto) en una ruta.
+    #[serde(default = "default_true")]
+    pub tier_change: bool,
+}
+
+impl Default for Eventos {
+    fn default() -> Self {
+        Self {
+            lifecycle: true,
+            model_change: true,
+            provider_change: true,
+            tier_change: true,
+        }
+    }
 }
 
 /// Valor por defecto de los flags booleanos opcionales (`true`): las claves
@@ -767,7 +821,7 @@ mod tests {
     use super::{
         BackendKind, DEFAULT_BLACKLIST_COOLDOWN_MS, DEFAULT_MIN_PRICE_DELTA,
         DEFAULT_QUOTA_POLL_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_RESELECT_INTERVAL_MS,
-        OnExceed, Profile, load,
+        Notificaciones, OnExceed, Profile, load,
     };
 
     fn write_temp(contents: &str) -> tempfile::NamedTempFile {
@@ -1458,6 +1512,105 @@ route:
             load(file.path()).is_err(),
             "on_exceed desconocido debe rechazarse"
         );
+    }
+
+    /// YAML mínimo con el bloque `notificaciones` indicado.
+    fn notificaciones_yaml(notificaciones: &str) -> String {
+        format!(
+            r#"
+route:
+  - name: mech-writer
+    backend:
+      - base_url: "http://localhost:11434/v1"
+        model: "qwen2.5:7b-instruct"
+{notificaciones}
+"#
+        )
+    }
+
+    /// Scenario: bloque `notificaciones` completo se deserializa tal cual.
+    #[test]
+    fn notificaciones_block_is_parsed() {
+        let file = write_temp(&notificaciones_yaml(
+            "notificaciones:\n  desktop: false\n  eventos:\n    lifecycle: true\n    model_change: false\n    provider_change: true\n    tier_change: true",
+        ));
+
+        let config = load(file.path()).expect("un `notificaciones` válido debe cargar");
+        let notificaciones = config.notificaciones.expect("el bloque debe estar");
+
+        assert!(!notificaciones.desktop);
+        assert!(notificaciones.eventos.lifecycle);
+        assert!(!notificaciones.eventos.model_change);
+        assert!(notificaciones.eventos.provider_change);
+        assert!(notificaciones.eventos.tier_change);
+    }
+
+    /// Scenario: sin clave `notificaciones` el canal y todos los eventos
+    /// quedan activos (los defaults lo deciden, no la ausencia).
+    #[test]
+    fn notificaciones_absent_means_all_active() {
+        let file = write_temp(&notificaciones_yaml(""));
+
+        let config = load(file.path()).expect("sin `notificaciones` debe cargar");
+        assert!(config.notificaciones.is_none());
+
+        let defaults = Notificaciones::default();
+        assert!(defaults.desktop, "desktop activo por defecto");
+        assert!(defaults.eventos.lifecycle);
+        assert!(defaults.eventos.model_change);
+        assert!(defaults.eventos.provider_change);
+        assert!(defaults.eventos.tier_change);
+    }
+
+    /// Scenario: `desktop: false` desactiva el canal pero deja los eventos
+    /// con sus defaults (todos activos).
+    #[test]
+    fn notificaciones_desktop_false_keeps_eventos_default() {
+        let file = write_temp(&notificaciones_yaml("notificaciones:\n  desktop: false"));
+
+        let config = load(file.path()).expect("`desktop: false` debe cargar");
+        let notificaciones = config.notificaciones.expect("el bloque debe estar");
+
+        assert!(!notificaciones.desktop);
+        assert!(
+            notificaciones.eventos.lifecycle,
+            "eventos ausentes: activos"
+        );
+        assert!(notificaciones.eventos.model_change);
+        assert!(notificaciones.eventos.provider_change);
+        assert!(notificaciones.eventos.tier_change);
+    }
+
+    /// Scenario: bloque `eventos` ausente dentro de `notificaciones` deja
+    /// todos los eventos activos.
+    #[test]
+    fn notificaciones_eventos_block_absent_defaults_all_true() {
+        let file = write_temp(&notificaciones_yaml("notificaciones:\n  desktop: true"));
+
+        let config = load(file.path()).expect("debe cargar");
+        let notificaciones = config.notificaciones.expect("el bloque debe estar");
+
+        assert!(notificaciones.eventos.lifecycle);
+        assert!(notificaciones.eventos.model_change);
+        assert!(notificaciones.eventos.provider_change);
+        assert!(notificaciones.eventos.tier_change);
+    }
+
+    /// Scenario: un único evento desactivado no toca al resto.
+    #[test]
+    fn notificaciones_single_event_toggle_off() {
+        let file = write_temp(&notificaciones_yaml(
+            "notificaciones:\n  eventos:\n    model_change: false",
+        ));
+
+        let config = load(file.path()).expect("debe cargar");
+        let notificaciones = config.notificaciones.expect("el bloque debe estar");
+
+        assert!(notificaciones.desktop, "desktop sin tocar: activo");
+        assert!(!notificaciones.eventos.model_change, "el único desactivado");
+        assert!(notificaciones.eventos.lifecycle);
+        assert!(notificaciones.eventos.provider_change);
+        assert!(notificaciones.eventos.tier_change);
     }
 }
 
