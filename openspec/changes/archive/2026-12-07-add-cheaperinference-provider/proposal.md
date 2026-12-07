@@ -2,11 +2,11 @@
 
 ## Why
 
-El gateway solo soporta OpenRouter como proveedor dinámico (`BackendKind::OpenrouterFree`/`OpenrouterPaid`), con la lógica de catálogo y expansión acoplada a él en `config.rs`, `discovery.rs` y `proxy.rs`. Queremos añadir **CheaperInference** como segundo proveedor y seleccionar el **mejor candidato por precio** entre todos los proveedores configurados para el mismo modelo. Con "más proveedores en el futuro" como objetivo explícito, cada proveedor nuevo no puede exigir añadir un brazo de enum hardcodeado en tres ficheros: se introduce una abstracción de proveedor ahora.
+El gateway solo soporta OpenRouter como proveedor dinámico, con la lógica de catálogo y expansión acoplada a él en `config.rs`, `discovery.rs` y `proxy.rs`. Queremos añadir **CheaperInference** como segundo proveedor y seleccionar el **mejor candidato por precio** entre todos los proveedores configurados para el mismo modelo. Cada proveedor nuevo no puede exigir un brazo de enum hardcodeado en tres ficheros: se introduce una abstracción de proveedor ahora.
 
-API de CheaperInference verificada (issue #77): `GET {base_url}/v1/models` con Bearer devuelve 725 modelos (`{"object":"list","data":[...]}`) con `type` (solo `text` son chat), `context_length`, `capabilities.streaming`, `features` (`tool-use`), `is_free` y precios efectivos en USD/1M tokens (`pricing.input_per_million`/`output_per_million` como strings decimales, ya con el descuento aplicado). `POST {base_url}/v1/chat/completions` es OpenAI-compatible. `{base_url}` es el **host de la API** (p. ej. `https://api.cheaperinference.com`, sin prefijo de ruta, igual que hace OpenRouter en su ejemplo: la API vive bajo `/v1`).
+API de CheaperInference verificada (issue #77): catálogo `GET {base_url}/v1/models` y chat `POST {base_url}/v1/chat/completions`, OpenAI-compatible; el mapeo de `type`, `features` (`tool-use`), `streaming`, `is_free` y precios efectivos USD/1M queda especificado en el requirement del proveedor. `{base_url}` es el host de la API, sin prefijo de ruta.
 
-Decisión de producto: la selección "mejor calidad/precio" es **arbitraje por modelo canónico** (mismo modelo lógico → el proveedor más barato primero). No se introduce score de calidad entre modelos distintos.
+Decisión de producto: la selección es **arbitraje por modelo canónico** (mismo modelo lógico → el proveedor más barato primero); no se introduce score de calidad entre modelos distintos.
 
 ## What Changes
 
