@@ -558,7 +558,7 @@ async fn expand_backends(
     let mut candidates = Vec::new();
     // El salto del tier free por el gate se cuenta una sola vez por petición y
     // ruta, aunque haya varios backends free.
-    let mut free_skipped = false;
+    let mut free_skipped: Option<&'static str> = None;
     for (slot, backend) in route.backend.iter().enumerate() {
         match backend.kind {
             BackendKind::CheaperInference => {
@@ -576,7 +576,7 @@ async fn expand_backends(
             }
             BackendKind::OpenrouterFree | BackendKind::OpenrouterPaid => {
                 if state.discovery.free_quota_skip(route_idx, slot) {
-                    free_skipped = true;
+                    free_skipped = Some(crate::providers::provider_name(backend.kind));
                 }
                 let cooldown = state.discovery.cooldown(route_idx, slot);
                 // Un candidato ligero por modelo elegible.
@@ -597,11 +597,18 @@ async fn expand_backends(
             }
         }
     }
-    if free_skipped {
-        state.metrics.record_free_quota_skip(route_idx);
+    if let Some(provider) = free_skipped {
+        record_free_quota_skip(&state.metrics, route_idx, &route.name, provider);
     }
 
     arbitrate_candidates(state, route, candidates)
+}
+
+/// Registra el salto del tier free por agotamiento de cuota (change
+/// `add-dynamic-free-gate`): incrementa el contador de saltos etiquetado con
+/// el proveedor y emite el evento del salto en el journal.
+fn record_free_quota_skip(metrics: &Metrics, route_idx: usize, route: &str, provider: &str) {
+    todo!("GREEN: contador por proveedor + evento de salto")
 }
 
 /// Expande un backend `kind: cheaperinference` a sus candidatos (D1/D3).
@@ -2437,8 +2444,8 @@ mod tests {
         backend_id, chat_url, cost_usd, effective_cooldown, emit_request_event, expand_backends,
         handle_chat_completions, headers_show_daily_exhaustion, inject_include_usage, is_retryable,
         outcome_for_status, parse_body_ledger, parse_retry_after, parse_usage,
-        quota_reset_epoch_ms, quota_signal, read_quota_body, request_requires_tool_call,
-        response_has_tool_call, stream_response,
+        quota_reset_epoch_ms, quota_signal, read_quota_body, record_free_quota_skip,
+        request_requires_tool_call, response_has_tool_call, stream_response,
     };
     use crate::config::{Backend, BackendKind, GatewayConfig};
     use crate::discovery::{ModelEntry, Pricing};
@@ -4002,6 +4009,53 @@ route:
             survived.is_ok(),
             "el fallo del exportador debe quedar aislado en el emisor"
         );
+    }
+
+    // --- Salto del tier free: contador por proveedor y evento ----------------
+
+    /// Valor (último campo) de una línea de serie Prometheus.
+    fn series_value(line: &str) -> &str {
+        line.rsplit(' ').next().unwrap_or_default()
+    }
+
+    /// Scenario «métrica de saltos por proveedor» + evento de salto (change
+    /// `add-dynamic-free-gate`): el salto del tier free incrementa el contador
+    /// etiquetado con el proveedor y emite el evento en el journal.
+    #[test]
+    fn free_quota_skip_records_provider_counter_and_journal_event() {
+        let yaml = r#"
+route:
+  - name: salto-free
+    backend:
+      - kind: openrouter_free
+        base_url: "http://127.0.0.1:1/v1"
+        api_key_env: "FREE_GATE_OR_TEST_KEY"
+"#;
+        let config: GatewayConfig = serde_saphyr::from_str(yaml).expect("config de test válida");
+        let metrics = Arc::new(Metrics::new(&config));
+
+        let (captured, guard) = capture_ledger_logs();
+        record_free_quota_skip(&metrics, 0, "salto-free", "openrouter");
+        drop(guard);
+
+        let text = metrics.render();
+        let skip = text
+            .lines()
+            .find(|line| {
+                line.starts_with("llm_gateway_free_quota_skips_total")
+                    && line.contains(r#"route="salto-free""#)
+                    && line.contains(r#"provider="openrouter""#)
+            })
+            .expect("serie del contador de saltos");
+        assert_eq!(series_value(skip), "1", "contador de saltos:\n{text}");
+
+        let logs = captured.lock().expect("lock captured ledger logs").clone();
+        let event = logs
+            .iter()
+            .find(|log| log.contains("cuota free"))
+            .expect("el salto del tier free se registra como evento");
+        assert!(event.contains("provider=openrouter"), "{event}");
+        assert!(event.contains("route=salto-free"), "{event}");
     }
 
     // --- Grupo 5 (#39): métricas de tokens y coste ---------------------------
