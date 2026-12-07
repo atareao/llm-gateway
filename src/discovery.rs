@@ -1229,27 +1229,33 @@ impl crate::free_gate::HealthLookup for BlacklistHealth<'_> {
 ///
 /// Sustituye al filtro `free + tool-calling` de [`eligible_models`]: la
 /// exigencia de capacidades ahora vive en los criterios (`capabilities`, por
-/// defecto `[tool_use]`, comportamiento idéntico al previo).
+/// defecto `[tool_use]`, comportamiento idéntico al previo). Cada exclusión se
+/// contabiliza con su motivo (change `add-dynamic-free-gate`).
 fn free_eligible_models(
     catalog: &[ModelEntry],
     entry: &DynamicBackend,
     request_tokens: Option<u64>,
+    metrics: &Metrics,
 ) -> Vec<ModelEntry> {
     catalog
         .iter()
         .filter(|model| is_free(model))
-        .filter(|model| {
+        .filter_map(|model| {
             let features = crate::free_gate::CandidateFeatures::from_openrouter(model);
-            crate::free_gate::evaluate(
+            match crate::free_gate::evaluate(
                 &model.id,
                 &features,
                 model.context_length,
                 &entry.criteria,
                 request_tokens,
-            )
-            .is_none()
+            ) {
+                Some(reason) => {
+                    metrics.record_candidate_exclusion(reason, 1);
+                    None
+                }
+                None => Some(model.clone()),
+            }
         })
-        .cloned()
         .collect()
 }
 
@@ -1707,7 +1713,7 @@ impl Registry {
         catalog: &[ModelEntry],
         request_tokens: Option<u64>,
     ) -> Vec<String> {
-        let eligible = free_eligible_models(catalog, entry, request_tokens);
+        let eligible = free_eligible_models(catalog, entry, request_tokens, &self.metrics);
         let ordered = classify(&eligible, entry.classify_context());
         self.metrics
             .record_discovery_profile(&entry.base_url, entry.profile, ordered.len());
@@ -1771,7 +1777,9 @@ impl Registry {
             .blacklist
             .retain_eligible(&classify_paid(catalog, context));
         // Criterios globales que la clasificación de pago no cubre (inestables
-        // con `exclude_unstable`, contexto de la petición estimada).
+        // con `exclude_unstable`, contexto de la petición estimada). Cada
+        // exclusión se contabiliza con su motivo (change
+        // `add-dynamic-free-gate`).
         let by_id: HashMap<&str, &ModelEntry> = catalog
             .iter()
             .map(|model| (model.id.as_str(), model))
@@ -1781,14 +1789,19 @@ impl Registry {
                 return false;
             };
             let features = crate::free_gate::CandidateFeatures::from_openrouter(model);
-            crate::free_gate::evaluate(
+            match crate::free_gate::evaluate(
                 &model.id,
                 &features,
                 model.context_length,
                 &entry.criteria,
                 request_tokens,
-            )
-            .is_none()
+            ) {
+                Some(reason) => {
+                    self.metrics.record_candidate_exclusion(reason, 1);
+                    false
+                }
+                None => true,
+            }
         });
 
         let Some(cheapest) = candidates.first().cloned() else {
@@ -1939,7 +1952,7 @@ impl Registry {
             let Some(catalog) = cache.ensure().await else {
                 continue;
             };
-            let eligible = free_eligible_models(&catalog, entry, None);
+            let eligible = free_eligible_models(&catalog, entry, None, &self.metrics);
             for id in classify(&eligible, entry.classify_context()) {
                 if !seen.contains(&id) {
                     seen.insert(id.clone());

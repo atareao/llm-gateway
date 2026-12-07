@@ -403,8 +403,10 @@ mod tests {
     /// Scenario: contexto 1M configurable en la ruta.
     #[test]
     fn evaluate_applies_configured_min_context() {
-        let mut eligibility = Eligibility::default();
-        eligibility.min_context = 1_000_000;
+        let eligibility = Eligibility {
+            min_context: 1_000_000,
+            ..Default::default()
+        };
         let criteria = Criteria::from_eligibility(&eligibility);
         assert_eq!(
             evaluate(
@@ -448,8 +450,10 @@ mod tests {
     /// herramientas es elegible (el criterio reemplaza al filtro duro).
     #[test]
     fn evaluate_text_only_allows_model_without_tools() {
-        let mut eligibility = Eligibility::default();
-        eligibility.capabilities = vec![Capability::Text];
+        let eligibility = Eligibility {
+            capabilities: vec![Capability::Text],
+            ..Default::default()
+        };
         let criteria = Criteria::from_eligibility(&eligibility);
         assert_eq!(
             evaluate(
@@ -467,8 +471,10 @@ mod tests {
     /// Capacidad `structured_output` exigida y no declarada ⇒ exclusión.
     #[test]
     fn evaluate_requires_all_configured_capabilities() {
-        let mut eligibility = Eligibility::default();
-        eligibility.capabilities = vec![Capability::Text, Capability::StructuredOutput];
+        let eligibility = Eligibility {
+            capabilities: vec![Capability::Text, Capability::StructuredOutput],
+            ..Default::default()
+        };
         let criteria = Criteria::from_eligibility(&eligibility);
         let mut features = features(true, false);
         features.structured_output = false;
@@ -481,8 +487,10 @@ mod tests {
     /// Scenario: modelos inestables — `tinsel-alpha` se excluye.
     #[test]
     fn evaluate_excludes_unstable_ids_only_when_configured() {
-        let mut eligibility = Eligibility::default();
-        eligibility.exclude_unstable = true;
+        let eligibility = Eligibility {
+            exclude_unstable: true,
+            ..Default::default()
+        };
         let criteria = Criteria::from_eligibility(&eligibility);
         assert_eq!(
             evaluate(
@@ -597,7 +605,7 @@ mod tests {
 
     impl HealthLookup for FakeHealth {
         fn recently_failed(&self, model: &str) -> bool {
-            self.failed.iter().any(|m| *m == model)
+            self.failed.contains(&model)
         }
 
         fn latency(&self, model: &str) -> Option<Duration> {

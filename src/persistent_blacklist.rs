@@ -18,8 +18,8 @@
 //! verdad crítica.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::metrics::Metrics;
 
@@ -27,16 +27,18 @@ use crate::metrics::Metrics;
 /// ([`crate::budget::state_dir`]).
 pub const BLACKLIST_FILE: &str = "persistent-model-blacklist.json";
 
-// Fase RED: las firmas públicas existen para tipar los tests; la
-// implementación llega en GREEN.
-
 /// Blacklist persistente global de modelos, en disco.
+///
+/// El estado interno se protege con un `RwLock` síncrono (nunca se espera
+/// dentro del lock); la escritura a disco se hace **dentro** del lock de
+/// escritura para serializar los `rename` concurrentes, igual que el snapshot
+/// del presupuesto.
 pub struct PersistentBlacklist {
     /// Ruta del fichero de estado; `None` ⇒ solo memoria (sin persistencia).
     path: Option<PathBuf>,
     /// Entradas vivas, clave `(proveedor, modelo)`.
     entries: RwLock<HashMap<(String, String), Entry>>,
-    #[allow(dead_code)]
+    /// Gauges y contadores del change (`persistent_blacklist`).
     metrics: Arc<Metrics>,
 }
 
@@ -57,27 +59,91 @@ impl PersistentBlacklist {
     /// Abre (o crea) la blacklist persistente en `path`; `None` ⇒ memoria.
     ///
     /// Carga las entradas existentes del fichero; un fichero ilegible se
-    /// registra y se arranca vacío (nunca es un error fatal).
+    /// registra y se arranca vacío (nunca es un error fatal). El fichero solo
+    /// se crea con la primera marca, igual que el snapshot del presupuesto.
     pub fn open(path: Option<PathBuf>, metrics: Arc<Metrics>) -> Arc<Self> {
-        todo!("GREEN: carga desde disco")
+        let loaded = path.as_deref().and_then(load_entries).unwrap_or_default();
+        let size = loaded.len();
+        // El gauge refleja las entradas cargadas desde el arranque, no solo
+        // tras la primera marca.
+        metrics.set_persistent_blacklist_size(size);
+        if size > 0
+            && let Some(path) = &path
+        {
+            tracing::info!(
+                path = %path.display(),
+                size,
+                "blacklist persistente cargada del disco"
+            );
+        }
+        Arc::new(Self {
+            path,
+            entries: RwLock::new(loaded),
+            metrics,
+        })
     }
 
     /// Marca `(proveedor, modelo)` con un `reason` y persiste a disco.
     ///
     /// Marcar de nuevo un modelo ya presente actualiza el motivo y el
-    /// instante, sin duplicar la entrada.
+    /// instante, sin duplicar la entrada (y sin repetir el aviso del journal:
+    /// el modelo ya está excluido, solo se refresca la entrada).
     pub fn mark(&self, provider: &str, model: &str, reason: &str) {
-        todo!("GREEN: marca + persistencia")
+        let entry = Entry {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            reason: reason.to_owned(),
+            marked_at_ms: crate::discovery::now_ms(),
+        };
+        let (size, inserted) = {
+            let mut entries = self.write();
+            let inserted = match entries.entry((provider.to_owned(), model.to_owned())) {
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    *occupied.get_mut() = entry;
+                    false
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(entry);
+                    true
+                }
+            };
+            // La persistencia va DENTRO del lock de escritura: los escritores
+            // quedan serializados y ningún `rename` concurrente puede
+            // entrelazar escritura y `rename` sobre el mismo `.tmp` (mismo
+            // razonamiento que el snapshot del presupuesto).
+            if let Some(path) = &self.path {
+                persist_entries(path, &entries);
+            }
+            (entries.len(), inserted)
+        };
+        self.metrics.set_persistent_blacklist_size(size);
+        if inserted {
+            tracing::warn!(
+                provider,
+                model,
+                reason,
+                "modelo añadido a la blacklist persistente: declaraba la capacidad y falló en runtime"
+            );
+        } else {
+            tracing::debug!(
+                provider,
+                model,
+                reason,
+                "entrada de blacklist persistente refrescada"
+            );
+        }
     }
 
     /// `true` si `(proveedor, modelo)` está en la blacklist persistente.
     pub fn is_blocked(&self, provider: &str, model: &str) -> bool {
-        todo!("GREEN: consulta")
+        self.read().keys().any(|(entry_provider, entry_model)| {
+            entry_provider.as_str() == provider && entry_model.as_str() == model
+        })
     }
 
     /// Número de entradas vivas.
     pub fn len(&self) -> usize {
-        todo!("GREEN: tamaño")
+        self.read().len()
     }
 
     /// `true` si no hay entradas.
@@ -88,7 +154,105 @@ impl PersistentBlacklist {
     /// Devuelve los ids de `ids` que **no** están en la blacklist persistente
     /// para `proveedor`, conservando el orden.
     pub fn retain_eligible(&self, provider: &str, ids: &[String]) -> Vec<String> {
-        todo!("GREEN: filtro")
+        let entries = self.read();
+        ids.iter()
+            .filter(|id| {
+                !entries.keys().any(|(entry_provider, entry_model)| {
+                    entry_provider.as_str() == provider && entry_model.as_str() == *id
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<(String, String), Entry>> {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<(String, String), Entry>> {
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Lee las entradas de la blacklist desde `path`; `None` si el fichero no
+/// existe o no se puede leer/parsear (nunca es un error fatal: la blacklist
+/// es una optimización de memoria, no una fuente de verdad crítica).
+fn load_entries(path: &Path) -> Option<HashMap<(String, String), Entry>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "no se pudo leer la blacklist persistente; se arranca vacía"
+            );
+            return None;
+        }
+    };
+    let entries: Vec<Entry> = match serde_json::from_slice(&bytes) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "blacklist persistente ilegible; se arranca vacía"
+            );
+            return None;
+        }
+    };
+    Some(
+        entries
+            .into_iter()
+            .map(|entry| ((entry.provider.clone(), entry.model.clone()), entry))
+            .collect(),
+    )
+}
+
+/// Escribe las entradas de forma atómica: fichero temporal + `rename`.
+///
+/// El nombre del temporal es fijo (`persistent-model-blacklist.json.tmp`), así
+/// que las llamadas deben llegar **serializadas**: `mark` lo invoca bajo el
+/// lock de escritura, que es lo que garantiza la exclusión.
+///
+/// Un fallo (disco lleno, permisos, directorio de estado inexistente) se
+/// registra y se ignora: la exclusión sigue viva en memoria y el fichero se
+/// repara con la siguiente marca.
+fn persist_entries(path: &Path, entries: &HashMap<(String, String), Entry>) {
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(
+            dir = %parent.display(),
+            error = %err,
+            "no se pudo crear el directorio de estado de la blacklist persistente"
+        );
+        return;
+    }
+    // Orden determinista (proveedor, modelo): el fichero queda estable entre
+    // escrituras y es legible/editable a mano (la limpieza es manual).
+    let mut ordered: Vec<&Entry> = entries.values().collect();
+    ordered.sort_by(|a, b| (&a.provider, &a.model).cmp(&(&b.provider, &b.model)));
+    let bytes = match serde_json::to_vec(&ordered) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, "blacklist persistente no serializable; se omite");
+            return;
+        }
+    };
+    // `persistent-model-blacklist.json` → `...json.tmp` en el mismo directorio:
+    // el `rename` es atómico en el mismo filesystem.
+    let tmp = path.with_extension("json.tmp");
+    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "no se pudo escribir la blacklist persistente"
+        );
     }
 }
 

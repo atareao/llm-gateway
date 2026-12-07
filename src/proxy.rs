@@ -148,18 +148,40 @@ pub struct AppState {
     /// atiende con éxito y notifica cambios de modelo/proveedor/tier sobre la
     /// misma ranura [`AppState::notifier`].
     pub event_notifier: Arc<crate::notify::EventNotifier>,
+    /// Blacklist persistente en disco de modelos que declaran una capacidad y
+    /// fallan en runtime (change `add-dynamic-free-gate`); independiente de la
+    /// blacklist transitoria por cooldown de [`AppState::discovery`].
+    pub persistent_blacklist: Arc<crate::persistent_blacklist::PersistentBlacklist>,
 }
 
 impl AppState {
     /// Construye el estado a partir de una configuración ya cargada.
     ///
     /// El cliente HTTP aplica un [`CONNECT_TIMEOUT`] para que un backend caído
-    /// falle rápido y el failover no se demore.
+    /// falle rápido y el failover no se demore. La blacklist persistente vive
+    /// en el directorio de estado ([`crate::budget::state_dir`]).
     ///
     /// # Errors
     /// Devuelve el error si el cliente HTTP no se puede construir (p. ej. si
     /// falla la inicialización del backend TLS).
     pub fn new(config: GatewayConfig) -> Result<Self, reqwest::Error> {
+        Self::build(
+            config,
+            crate::budget::state_dir()
+                .map(|dir| dir.join(crate::persistent_blacklist::BLACKLIST_FILE)),
+        )
+    }
+
+    /// Construcción completa, con la ruta de la blacklist persistente
+    /// explícita (tests: aislar el estado en disco en un directorio propio).
+    ///
+    /// # Errors
+    /// Devuelve el error si el cliente HTTP no se puede construir (p. ej. si
+    /// falla la inicialización del backend TLS).
+    pub fn build(
+        config: GatewayConfig,
+        persistent_blacklist_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .build()?;
@@ -199,6 +221,13 @@ impl AppState {
             .unwrap_or_default();
         let event_notifier = Arc::new(crate::notify::EventNotifier::new(notifier.clone(), eventos));
 
+        // Blacklist persistente (change `add-dynamic-free-gate`): carga las
+        // entradas del disco al arrancar; sin ruta, solo memoria.
+        let persistent_blacklist = crate::persistent_blacklist::PersistentBlacklist::open(
+            persistent_blacklist_path,
+            Arc::clone(&metrics),
+        );
+
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -209,6 +238,7 @@ impl AppState {
             budget,
             notifier,
             event_notifier,
+            persistent_blacklist,
         })
     }
 }
@@ -579,12 +609,18 @@ async fn expand_backends(
                     free_skipped = Some(crate::providers::provider_name(backend.kind));
                 }
                 let cooldown = state.discovery.cooldown(route_idx, slot);
-                // Un candidato ligero por modelo elegible.
-                for model in state
+                let provider = crate::providers::provider_name(backend.kind);
+                let models = state
                     .discovery
                     .expand(route_idx, slot, request_tokens)
-                    .await
-                {
+                    .await;
+                // Blacklist persistente (change `add-dynamic-free-gate`): los
+                // modelos marcados por capacidad incumplida se excluyen de la
+                // expansión, free y pago por igual. El filtro va tras la
+                // expansión de `discovery` (que solo conoce su blacklist
+                // transitoria por cooldown).
+                let models = retain_persistent_eligible(state, provider, models);
+                for model in models {
                     candidates.push(
                         Candidate::from_backend(slot, backend)
                             .with_model(model)
@@ -604,11 +640,37 @@ async fn expand_backends(
     arbitrate_candidates(state, route, candidates)
 }
 
+/// Excluye de `models` los que están en la blacklist persistente para
+/// `provider` (change `add-dynamic-free-gate`) y contabiliza cada exclusión
+/// con `reason="persistent_blacklist"`.
+fn retain_persistent_eligible(
+    state: &AppState,
+    provider: &str,
+    models: Vec<String>,
+) -> Vec<String> {
+    let before = models.len();
+    let eligible = state
+        .persistent_blacklist
+        .retain_eligible(provider, &models);
+    let excluded = (before - eligible.len()) as u64;
+    if excluded > 0 {
+        state
+            .metrics
+            .record_candidate_exclusion(crate::free_gate::reasons::PERSISTENT_BLACKLIST, excluded);
+    }
+    eligible
+}
+
 /// Registra el salto del tier free por agotamiento de cuota (change
 /// `add-dynamic-free-gate`): incrementa el contador de saltos etiquetado con
 /// el proveedor y emite el evento del salto en el journal.
 fn record_free_quota_skip(metrics: &Metrics, route_idx: usize, route: &str, provider: &str) {
-    todo!("GREEN: contador por proveedor + evento de salto")
+    metrics.record_free_quota_skip(route_idx, provider);
+    tracing::info!(
+        route = %route,
+        provider = provider,
+        "cuota free del proveedor agotada: se salta el tier free hacia el siguiente proveedor"
+    );
 }
 
 /// Expande un backend `kind: cheaperinference` a sus candidatos (D1/D3).
@@ -692,24 +754,40 @@ async fn expand_cheaperinference(
     // con `tool_use` (D3).
     let criteria =
         crate::discovery::resolve_criteria(&state.config.free_gate, backend.discovery.as_ref());
-    let ids: Vec<String> = models
-        .iter()
-        .filter(|model| !requires_tool_call || model.tool_use)
-        .filter(|model| {
-            let features = crate::free_gate::CandidateFeatures::from_ci(model);
-            crate::free_gate::evaluate(
-                &model.id,
-                &features,
-                model.context_length,
-                &criteria,
-                request_tokens,
-            )
-            .is_none()
-        })
-        .filter(|model| model.input_price_per_m.is_finite() && model.output_price_per_m.is_finite())
-        .map(|model| model.id.clone())
-        .collect();
+    // La cadena de filtros contabiliza cada exclusión con su motivo (change
+    // `add-dynamic-free-gate`): tool-use exigido por la petición
+    // (`capabilities`), criterios de elegibilidad y precio desconocido.
+    let mut ids: Vec<String> = Vec::with_capacity(models.len());
+    for model in models.iter() {
+        if requires_tool_call && !model.tool_use {
+            state
+                .metrics
+                .record_candidate_exclusion(crate::free_gate::reasons::CAPABILITIES, 1);
+            continue;
+        }
+        let features = crate::free_gate::CandidateFeatures::from_ci(model);
+        if let Some(reason) = crate::free_gate::evaluate(
+            &model.id,
+            &features,
+            model.context_length,
+            &criteria,
+            request_tokens,
+        ) {
+            state.metrics.record_candidate_exclusion(reason, 1);
+            continue;
+        }
+        if !(model.input_price_per_m.is_finite() && model.output_price_per_m.is_finite()) {
+            state
+                .metrics
+                .record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
+            continue;
+        }
+        ids.push(model.id.clone());
+    }
     let ids = state.discovery.blacklist().retain_eligible(&ids);
+    // Blacklist persistente (change `add-dynamic-free-gate`): aplica a todos
+    // los proveedores, también a CheaperInference.
+    let ids = retain_persistent_eligible(state, crate::providers::provider_name(backend.kind), ids);
     // Criterios de preferencia (change `add-dynamic-free-gate`): implicit-
     // caching y salud reciente; reordenación estable que no excluye.
     let by_id: HashMap<&str, &crate::providers::ProviderModel> = models
@@ -771,7 +849,7 @@ fn arbitrate_candidates(
     candidates: Vec<Candidate>,
 ) -> Vec<Candidate> {
     let aliases = state.aliases.as_ref();
-    let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
+    let slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
     let mut dynamic: Vec<(usize, ArbitrationCandidate)> = Vec::new();
     for (position, candidate) in slots.iter().enumerate() {
         let Some(candidate) = candidate else {
@@ -785,6 +863,9 @@ fn arbitrate_candidates(
         // candidato (change `add-dynamic-free-gate`: precio conocido
         // obligatorio); ya no se degrada a `∞` para intentarlo el último.
         let Some(price) = candidate_price(state, candidate) else {
+            state
+                .metrics
+                .record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
             continue;
         };
         let (pin, pout) = price;
@@ -1343,6 +1424,21 @@ async fn route_with_failover(
                             && status.is_success()
                             && !response_has_tool_call(&body_bytes)
                         {
+                            // Capacidad exigida e incumplida en runtime (change
+                            // `add-dynamic-free-gate`): el modelo entra en la
+                            // blacklist persistente global con clave
+                            // proveedor+modelo. Solo candidatos dinámicos: el
+                            // modelo de un backend estático está fijado en la
+                            // config y la blacklist no lo filtraría de nada.
+                            if candidate.provider
+                                != crate::providers::provider_name(BackendKind::Static)
+                            {
+                                state.persistent_blacklist.mark(
+                                    candidate.provider,
+                                    &candidate.model,
+                                    AttemptResult::NoToolCall.label(),
+                                );
+                            }
                             state.metrics.record_attempt(
                                 route_idx,
                                 backend_idx,
