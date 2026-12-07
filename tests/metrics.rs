@@ -632,3 +632,91 @@ async fn no_tool_call_attempt_is_recorded() {
         "intento sin tool_calls:\n{body}"
     );
 }
+
+/// Escenario «Error de upstream pasado al cliente»: un backend que responde
+/// `400` se pasa tal cual al cliente, pero el ledger lo etiqueta como
+/// `upstream_error` (no `success`) tanto en el outcome de la petición como en
+/// el resultado del intento.
+#[tokio::test]
+async fn upstream_error_status_marks_outcome_and_attempt_result() {
+    let route = "err-upstream-nostream";
+    let backend = spawn_status_backend(StatusCode::BAD_REQUEST).await;
+    let gateway = spawn_gateway(route, &[(&backend, "m")]).await;
+
+    let response = post_chat(&gateway, json!({"model": route, "messages": []})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let (_, _, body) = get_metrics(&gateway).await;
+    let route = route_label(route);
+    assert_eq!(
+        series_value(
+            &body,
+            &[
+                "llm_gateway_requests_total",
+                &route,
+                r#"streaming="false""#,
+                r#"outcome="upstream_error""#
+            ]
+        ),
+        Some("1"),
+        "contador de peticiones upstream_error:\n{body}"
+    );
+    assert_eq!(
+        series_value(
+            &body,
+            &[
+                "llm_gateway_requests_total",
+                &route,
+                r#"streaming="false""#,
+                r#"outcome="success""#
+            ]
+        ),
+        Some("0"),
+        "success no debe incrementarse para un error de upstream:\n{body}"
+    );
+    assert_eq!(
+        series_value(
+            &body,
+            &[
+                "llm_gateway_backend_attempts_total",
+                &route,
+                r#"result="upstream_error""#
+            ]
+        ),
+        Some("1"),
+        "intento del backend upstream_error:\n{body}"
+    );
+}
+
+/// Escenario «Error de upstream en streaming»: un backend que responde `400` a
+/// `stream: true` se pasa tal cual al cliente y el outcome se etiqueta
+/// `upstream_error`.
+#[tokio::test]
+async fn upstream_error_status_in_streaming_marks_outcome() {
+    let route = "err-upstream-stream";
+    let backend = spawn_status_backend(StatusCode::BAD_REQUEST).await;
+    let gateway = spawn_gateway(route, &[(&backend, "m")]).await;
+
+    let response = post_chat(
+        &gateway,
+        json!({"model": route, "messages": [], "stream": true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let (_, _, body) = get_metrics(&gateway).await;
+    let route = route_label(route);
+    assert_eq!(
+        series_value(
+            &body,
+            &[
+                "llm_gateway_requests_total",
+                &route,
+                r#"streaming="true""#,
+                r#"outcome="upstream_error""#
+            ]
+        ),
+        Some("1"),
+        "contador de peticiones en streaming upstream_error:\n{body}"
+    );
+}

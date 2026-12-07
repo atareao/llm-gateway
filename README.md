@@ -99,7 +99,7 @@ loopback por defecto.
 
 | Métrica | Tipo | Etiquetas |
 |---|---|---|
-| `llm_gateway_requests_total` | counter | `route`, `streaming`, `outcome` (`success`, `all_failed`) |
+| `llm_gateway_requests_total` | counter | `route`, `streaming`, `outcome` (`success`, `upstream_error`, `all_failed`) |
 | `llm_gateway_request_duration_seconds` | histogram | `route`, `streaming` |
 | `llm_gateway_failover_total` | counter | `route` |
 | `llm_gateway_backend_attempts_total` | counter | `route`, `backend`, `result` |
@@ -108,8 +108,9 @@ loopback por defecto.
 | `llm_gateway_warmup_total` | counter | `route`, `backend`, `result` |
 | `llm_gateway_errors_total` | counter | `kind` (`invalid_request`, `model_not_found`) |
 
-`result` vale `success`, `retryable_status`, `transport_error`,
-`first_byte_timeout`, `missing_api_key`, `body_error` o `no_tool_call` (este
+`result` vale `success`, `upstream_error`, `retryable_status`,
+`transport_error`, `first_byte_timeout`, `missing_api_key`, `body_error` o
+`no_tool_call` (este
 último es una respuesta `2xx` sin `tool_calls` cuando la petición exigía una
 llamada a herramienta; ver [`docs/toolcall-failover.md`](docs/toolcall-failover.md).
 Los histogramas usan los buckets `0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,

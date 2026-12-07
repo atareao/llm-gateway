@@ -314,10 +314,9 @@ async fn handle_chat_completions(
     let result = route_with_failover(&state, route_idx, route, &body, streaming, &request_id).await;
 
     let elapsed = started.elapsed();
-    let outcome = if result.is_ok() {
-        Outcome::Success
-    } else {
-        Outcome::AllFailed
+    let outcome = match &result {
+        Ok(response) => outcome_for_status(response.status()),
+        Err(_) => Outcome::AllFailed,
     };
     state
         .metrics
@@ -754,30 +753,45 @@ async fn route_with_failover(
             }
             Ok(response) => {
                 if streaming {
+                    let status = response.status();
+                    let attempt = attempt_result_for_status(status);
+                    let outcome = outcome_for_status(status);
                     state.metrics.record_attempt(
                         route_idx,
                         backend_idx,
-                        AttemptResult::Success,
+                        attempt,
                         attempt_started.elapsed(),
                     );
                     tracing::debug!(
                         backend = %candidate_id,
-                        result = AttemptResult::Success.label(),
+                        result = attempt.label(),
                         latency_ms = attempt_started.elapsed().as_millis() as u64,
-                        "intento completado"
+                        "intento finalizado"
                     );
                     if attempts > 1 {
                         state.metrics.record_failover(route_idx);
                     }
-                    tracing::info!(
-                        request_id = %request_id,
-                        route = %route.name,
-                        streaming,
-                        outcome = Outcome::Success.label(),
-                        attempts,
-                        latency_ms = started.elapsed().as_millis() as u64,
-                        "petición completada"
-                    );
+                    if status.is_success() {
+                        tracing::info!(
+                            request_id = %request_id,
+                            route = %route.name,
+                            streaming,
+                            outcome = outcome.label(),
+                            attempts,
+                            latency_ms = started.elapsed().as_millis() as u64,
+                            "petición completada"
+                        );
+                    } else {
+                        tracing::info!(
+                            request_id = %request_id,
+                            route = %route.name,
+                            streaming,
+                            outcome = outcome.label(),
+                            attempts,
+                            latency_ms = started.elapsed().as_millis() as u64,
+                            "respuesta de upstream pasada al cliente"
+                        );
+                    }
                     // Ledger de observabilidad (#39): el evento `request` se
                     // emite al agotarse el stream (chunk centinela), fuera del
                     // camino de bytes. Los precios se resuelven ahora, en el
@@ -796,8 +810,9 @@ async fn route_with_failover(
                         streaming,
                         attempts,
                         failover: attempts > 1,
-                        outcome: Outcome::Success.label(),
-                        result: Outcome::Success.label(),
+                        outcome: outcome.label(),
+                        result: outcome.label(),
+                        upstream_status: Some(status.as_u16()),
                         finish_reason: None,
                         latency_ms: 0,
                         tokens_in: None,
@@ -820,8 +835,11 @@ async fn route_with_failover(
 
                 match full_response(response, &candidate_id).await {
                     Ok((response, body_bytes)) => {
+                        let status = response.status();
+                        let attempt = attempt_result_for_status(status);
+                        let outcome = outcome_for_status(status);
                         if requires_tool_call
-                            && response.status().is_success()
+                            && status.is_success()
                             && !response_has_tool_call(&body_bytes)
                         {
                             state.metrics.record_attempt(
@@ -855,27 +873,39 @@ async fn route_with_failover(
                         state.metrics.record_attempt(
                             route_idx,
                             backend_idx,
-                            AttemptResult::Success,
+                            attempt,
                             attempt_started.elapsed(),
                         );
                         tracing::debug!(
                             backend = %candidate_id,
-                            result = AttemptResult::Success.label(),
+                            result = attempt.label(),
                             latency_ms = attempt_started.elapsed().as_millis() as u64,
-                            "intento completado"
+                            "intento finalizado"
                         );
                         if attempts > 1 {
                             state.metrics.record_failover(route_idx);
                         }
-                        tracing::info!(
-                            request_id = %request_id,
-                            route = %route.name,
-                            streaming,
-                            outcome = Outcome::Success.label(),
-                            attempts,
-                            latency_ms = started.elapsed().as_millis() as u64,
-                            "petición completada"
-                        );
+                        if status.is_success() {
+                            tracing::info!(
+                                request_id = %request_id,
+                                route = %route.name,
+                                streaming,
+                                outcome = outcome.label(),
+                                attempts,
+                                latency_ms = started.elapsed().as_millis() as u64,
+                                "petición completada"
+                            );
+                        } else {
+                            tracing::info!(
+                                request_id = %request_id,
+                                route = %route.name,
+                                streaming,
+                                outcome = outcome.label(),
+                                attempts,
+                                latency_ms = started.elapsed().as_millis() as u64,
+                                "respuesta de upstream pasada al cliente"
+                            );
+                        }
                         // Ledger de observabilidad (#39): el evento `request`
                         // con los precios del modelo en el momento de la
                         // petición; un fallo del emisor no altera la respuesta
@@ -893,8 +923,9 @@ async fn route_with_failover(
                             streaming,
                             attempts,
                             failover: attempts > 1,
-                            outcome: Outcome::Success.label(),
-                            result: Outcome::Success.label(),
+                            outcome: outcome.label(),
+                            result: outcome.label(),
+                            upstream_status: Some(status.as_u16()),
                             finish_reason,
                             latency_ms: started.elapsed().as_millis() as u64,
                             tokens_in: usage.prompt_tokens,
@@ -1001,6 +1032,7 @@ async fn route_with_failover(
         failover: attempts > 1,
         outcome: Outcome::AllFailed.label(),
         result: Outcome::AllFailed.label(),
+        upstream_status: None,
         finish_reason: None,
         latency_ms: started.elapsed().as_millis() as u64,
         tokens_in: None,
@@ -1068,6 +1100,28 @@ fn is_retryable(status: StatusCode, free_tier: bool) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
         || (free_tier && status == StatusCode::FORBIDDEN)
+}
+
+/// Resultado del intento según el status de la respuesta del backend en la
+/// rama no reintentable: `2xx` es `Success`; cualquier otro status es
+/// `UpstreamError` (la respuesta se pasa tal cual al cliente, sin reintento).
+fn attempt_result_for_status(status: StatusCode) -> AttemptResult {
+    if status.is_success() {
+        AttemptResult::Success
+    } else {
+        AttemptResult::UpstreamError
+    }
+}
+
+/// Outcome global de la petición según el status de la respuesta devuelta por
+/// el backend: `2xx` es `Success`; una respuesta no `2xx` no reintentable es
+/// `UpstreamError`.
+fn outcome_for_status(status: StatusCode) -> Outcome {
+    if status.is_success() {
+        Outcome::Success
+    } else {
+        Outcome::UpstreamError
+    }
 }
 
 /// Indica si la petición **exige** una llamada a herramienta: requiere que
@@ -1564,11 +1618,14 @@ struct RequestEvent {
     /// `true` si hizo falta más de un intento (failover antes del primer
     /// byte).
     failover: bool,
-    /// Resultado global de la petición (`success`/`all_failed`).
+    /// Resultado global de la petición (`success`/`upstream_error`/`all_failed`).
     outcome: &'static str,
     /// Resultado de la petición, alias de [`RequestEvent::outcome`] para los
     /// dashboards que consultan el campo `result`.
     result: &'static str,
+    /// Código HTTP del backend que atendió la petición; `None` si se agotó la
+    /// cadena sin respuesta.
+    upstream_status: Option<u16>,
     /// `finish_reason` informado por el upstream, si se conoció.
     finish_reason: Option<String>,
     /// Latencia total de la petición, en ms (en streaming, hasta agotar el
@@ -1654,6 +1711,7 @@ fn emit_request_event(event: &RequestEvent, enabled: bool) {
             attempts = event.attempts,
             failover = event.failover,
             outcome = event.outcome,
+            upstream_status = event.upstream_status,
             finish_reason = event.finish_reason,
             latency_ms = event.latency_ms,
             tokens_in = event.tokens_in,
@@ -1834,11 +1892,12 @@ async fn healthz() -> &'static str {
 mod tests {
     use super::{
         AppState, Candidate, MAX_RETRY_AFTER, MAX_SSE_LINE_BYTES, Metrics, QUOTA_BODY_LIMIT,
-        QuotaSignal, RequestEvent, RequestSink, StreamUsage, TokenUsage, backend_id, chat_url,
-        cost_usd, effective_cooldown, emit_request_event, expand_backends, handle_chat_completions,
-        headers_show_daily_exhaustion, inject_include_usage, is_retryable, parse_body_ledger,
-        parse_retry_after, parse_usage, quota_reset_epoch_ms, quota_signal, read_quota_body,
-        request_requires_tool_call, response_has_tool_call, stream_response,
+        QuotaSignal, RequestEvent, RequestSink, StreamUsage, TokenUsage, attempt_result_for_status,
+        backend_id, chat_url, cost_usd, effective_cooldown, emit_request_event, expand_backends,
+        handle_chat_completions, headers_show_daily_exhaustion, inject_include_usage, is_retryable,
+        outcome_for_status, parse_body_ledger, parse_retry_after, parse_usage,
+        quota_reset_epoch_ms, quota_signal, read_quota_body, request_requires_tool_call,
+        response_has_tool_call, stream_response,
     };
     use crate::config::{Backend, BackendKind, GatewayConfig};
     use crate::discovery::{ModelEntry, Pricing};
@@ -2871,6 +2930,7 @@ route:
             failover: false,
             outcome: "success",
             result: "success",
+            upstream_status: Some(200),
             finish_reason: Some("stop".to_owned()),
             latency_ms: 42,
             tokens_in: Some(1000),
@@ -2896,6 +2956,7 @@ route:
         assert_eq!(json["attempts"], json!(1));
         assert_eq!(json["failover"], json!(false));
         assert_eq!(json["outcome"], json!("success"));
+        assert_eq!(json["upstream_status"], json!(200));
         assert_eq!(json["finish_reason"], json!("stop"));
         assert_eq!(json["latency_ms"], json!(42));
         assert_eq!(json["tokens_in"], json!(1000));
@@ -3216,6 +3277,7 @@ route:
         assert!(request.contains("attempts=1"), "{request}");
         assert!(request.contains("failover=false"), "{request}");
         assert!(request.contains("outcome=success"), "{request}");
+        assert!(request.contains("upstream_status=200"), "{request}");
         assert!(request.contains("finish_reason=stop"), "{request}");
         assert!(request.contains("latency_ms=42"), "{request}");
         assert!(request.contains("tokens_in=1000"), "{request}");
@@ -3509,5 +3571,31 @@ route:
         assert!(is_retryable(StatusCode::INTERNAL_SERVER_ERROR, true));
         assert!(is_retryable(StatusCode::BAD_GATEWAY, false));
         assert!(is_retryable(StatusCode::SERVICE_UNAVAILABLE, true));
+    }
+
+    #[test]
+    fn status_classification_maps_2xx_to_success_and_rest_to_upstream_error() {
+        assert_eq!(attempt_result_for_status(StatusCode::OK).label(), "success");
+        assert_eq!(
+            attempt_result_for_status(StatusCode::CREATED).label(),
+            "success"
+        );
+        assert_eq!(
+            attempt_result_for_status(StatusCode::BAD_REQUEST).label(),
+            "upstream_error"
+        );
+        assert_eq!(
+            attempt_result_for_status(StatusCode::NOT_FOUND).label(),
+            "upstream_error"
+        );
+        assert_eq!(
+            attempt_result_for_status(StatusCode::UNPROCESSABLE_ENTITY).label(),
+            "upstream_error"
+        );
+        assert_eq!(outcome_for_status(StatusCode::OK).label(), "success");
+        assert_eq!(
+            outcome_for_status(StatusCode::BAD_REQUEST).label(),
+            "upstream_error"
+        );
     }
 }
