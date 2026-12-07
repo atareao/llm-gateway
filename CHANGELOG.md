@@ -1,4 +1,13 @@
 # Changelog
+## [0.7.0] - 2026-12-07
+
+### Features
+
+- *(observability)* Distinguir upstream_error en respuestas no reintentables
+
+### Miscellaneous Tasks
+
+- *(plans)* Archivar PLAN-025 (upstream_error, PR #74)
 ## [0.6.2] - 2026-12-06
 
 ### Bug Fixes
