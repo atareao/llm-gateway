@@ -42,20 +42,21 @@ exigidas pasan a una **blacklist persistente**.
 - **Observabilidad**: métricas y eventos del gate por proveedor y del tamaño de
   la blacklist persistente.
 
-## Supuestos a confirmar por el usuario
+## Decisiones confirmadas por el usuario
 
-1. **Dónde vive la lista de prioridad**: propongo una clave global
-   `free_priority: [openrouter, cheaperinference]`, aplicable a todas las rutas.
-   Alternativa: por ruta.
-2. **Disparador de la blacklist persistente**: propongo que se marca un modelo
-   cuando, exigiéndole una capacidad (`tool_use`, `streaming`, contexto, …), no
-   la cumple (falta en catálogo **o** falla en runtime al exigírsela). Alternativa:
-   solo la falta declarada en catálogo.
-3. **Clave de la blacklist persistente**: propongo `proveedor + modelo`
-   (el mismo id en dos proveedores son modelos distintos). Alternativa: id
-   canónico.
-4. **Purga de la blacklist persistente**: propongo sin caducidad (solo se limpia
-   a mano), frente al cooldown de la transitoria.
+1. **Criterios y blacklist son GLOBALES**: se aplican a todos los candidatos
+   (free y paid, todos los proveedores), no solo al tier free.
+2. **Criterios de exclusión**: `capabilities` (subconjunto de text, tool_use,
+   streaming, structured_output, reasoning; `text` implícito), `min_context`
+   (default **128000**, configurable; se usará 1M donde haga falta),
+   `exclude_unstable` (default false), precio conocido obligatorio.
+3. **Criterios de orden** (no excluyen): implicit-caching, salud reciente,
+   latencia, contexto desc / blend asc.
+4. **Blacklist persistente**: clave `proveedor + modelo`, sin caducidad
+   (limpieza manual), independiente de la blacklist transitoria por cooldown.
+5. **Prioridad**: lista explícita `free_priority` a nivel global.
+6. **Agotamiento**: cuota diaria por proveedor; un proveedor sin endpoint de
+   cuota (CheaperInference) no se agota por cuota.
 
 ## Fuera de alcance
 
