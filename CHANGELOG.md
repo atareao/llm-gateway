@@ -1,4 +1,23 @@
 # Changelog
+## [0.8.0] - 2026-12-07
+
+### Documentation
+
+- Documentación del proveedor y ejemplo de config
+
+### Features
+
+- *(providers)* Trait Provider + proveedores OpenRouter y CheaperInference
+- *(proxy)* Arbitraje de precio por identidad canónica en expand_backends
+
+### Miscellaneous Tasks
+
+- *(openspec)* Archive add-cheaperinference-provider (issue #77)
+- *(openspec)* Archive add-cheaperinference-provider (issue #77)
+
+### Testing
+
+- Suite providers/cheaperinference/arbitraje + regresión de rutas
 ## [0.7.0] - 2026-12-07
 
 ### Features
