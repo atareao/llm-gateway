@@ -32,7 +32,12 @@ const BUCKETS: [f64; 11] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.
 /// Nombre del `Meter` (scope de instrumentación).
 const SCOPE_NAME: &str = "llm-gateway";
 
-const OUTCOMES: [Outcome; 3] = [Outcome::Success, Outcome::UpstreamError, Outcome::AllFailed];
+const OUTCOMES: [Outcome; 4] = [
+    Outcome::Success,
+    Outcome::UpstreamError,
+    Outcome::AllFailed,
+    Outcome::Degraded,
+];
 const GLOBAL_OUTCOMES: [GlobalOutcome; 2] =
     [GlobalOutcome::InvalidRequest, GlobalOutcome::ModelNotFound];
 const ATTEMPT_RESULTS: [AttemptResult; 8] = [
@@ -52,6 +57,9 @@ pub enum Outcome {
     Success,
     UpstreamError,
     AllFailed,
+    /// Rechazada por el watchdog de presupuesto (`on_exceed: degrade`):
+    /// 429 sin contactar proveedor.
+    Degraded,
 }
 
 impl Outcome {
@@ -61,6 +69,7 @@ impl Outcome {
             Self::Success => "success",
             Self::UpstreamError => "upstream_error",
             Self::AllFailed => "all_failed",
+            Self::Degraded => "degraded",
         }
     }
 
@@ -69,6 +78,7 @@ impl Outcome {
             Self::Success => 0,
             Self::UpstreamError => 1,
             Self::AllFailed => 2,
+            Self::Degraded => 3,
         }
     }
 }
@@ -156,7 +166,7 @@ struct BackendMetrics {
 /// Atributos pre-registrados de una ruta.
 struct RouteMetrics {
     /// `[streaming][outcome]` → atributos `route`, `streaming`, `outcome`.
-    requests: [[Vec<KeyValue>; 3]; 2],
+    requests: [[Vec<KeyValue>; 4]; 2],
     /// Atributos `route`.
     failover: Vec<KeyValue>,
     /// `[streaming]` → atributos `route`, `streaming`.
@@ -1058,8 +1068,8 @@ mod tests {
             .collect();
         assert_eq!(
             lines.len(),
-            6,
-            "deben emitirse las 6 combinaciones:\n{text}"
+            8,
+            "deben emitirse las 8 combinaciones (2 streaming × 4 outcome):\n{text}"
         );
         assert!(
             lines.iter().all(|line| value(line) == "0"),
@@ -1848,6 +1858,8 @@ mod tests {
         assert_eq!(Outcome::Success.index(), 0);
         assert_eq!(Outcome::UpstreamError.index(), 1);
         assert_eq!(Outcome::AllFailed.index(), 2);
+        assert_eq!(Outcome::Degraded.label(), "degraded");
+        assert_eq!(Outcome::Degraded.index(), 3);
     }
 
     #[test]

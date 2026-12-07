@@ -104,15 +104,21 @@ fn gauge_value(body: &str, name: &str) -> Option<f64> {
         .and_then(|value| value.parse::<f64>().ok())
 }
 
+/// Fija la API key una vez por binario de test (la exigen los intentos).
+fn ensure_api_key() {
+    static SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    SET.get_or_init(|| unsafe {
+        std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    });
+}
+
 /// Scenario «petición remota suma al acumulador» + «gauges visibles»: la
 /// petición remota con coste conocido sube `gateway_budget_spent_usd` a
 /// 0.0036 y baja `gateway_budget_remaining_usd` a 4.9964; la petición local
 /// (backends `static`) no mueve el acumulador.
 #[tokio::test]
 async fn budget_gauges_track_remote_spend_only() {
-    unsafe {
-        std::env::set_var("OPENROUTER_API_KEY", "test-key");
-    }
+    ensure_api_key();
     let paid = spawn_paid_mock().await;
     let local = spawn_local_mock().await;
     let yaml = format!(

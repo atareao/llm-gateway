@@ -144,19 +144,26 @@ impl BudgetWatchdog {
     /// Registra el coste de una petición atendida por proveedor remoto.
     ///
     /// Secuencia: roll de fecha (medianoche local reinicia el acumulador) →
-    /// suma → gauges → snapshot (si `persist`) → reacción al cruce del
+    /// suma → snapshot (si `persist`) → gauges → reacción al cruce del
     /// umbral (WARN coalescido, notificación de escritorio).
     pub fn accumulate(&self, cost: f64) {
-        let (date, spent) = {
+        let spent = {
             let mut state = self.lock();
             self.roll_if_new_day(&mut state);
             state.spent += cost;
-            (state.date, state.spent)
+            // El snapshot se escribe DENTRO del mutex: los escritores quedan
+            // serializados y ningún `persist_snapshot` concurrente puede
+            // entrelazar escritura y `rename` sobre el mismo `.tmp` (carrera
+            // detectada en review: dos writers podían dejar el snapshot
+            // ilegible). La escritura son ~40 bytes, así que el tramo crítico
+            // apenas se alarga; los gauges y la reacción al cruce siguen
+            // fuera (la notificación nunca debe sostener el lock).
+            if let Some(path) = &self.snapshot {
+                persist_snapshot(path, state.date, state.spent);
+            }
+            state.spent
         };
         self.metrics.set_budget(spent);
-        if let Some(path) = &self.snapshot {
-            persist_snapshot(path, date, spent);
-        }
         self.react_if_over(spent, cost);
     }
 
@@ -369,6 +376,10 @@ fn load_snapshot(path: &Path, today: Date) -> Option<f64> {
 }
 
 /// Escribe el snapshot de forma atómica: fichero temporal + `rename`.
+///
+/// El nombre del temporal es fijo (`budget-snapshot.json.tmp`), así que las
+/// llamadas deben llegar **serializadas**: `accumulate` lo invoca bajo el
+/// mutex del estado del watchdog, que es lo que garantiza la exclusión.
 ///
 /// Un fallo (disco lleno, permisos, directorio de estado inexistente) se
 /// registra y se ignora: el watchdog sigue funcionando, solo perdería el
@@ -638,6 +649,59 @@ mod tests {
             &NotifierSlot::default(),
         );
         assert!(watchdog.spent().abs() < 1e-9, "{}", watchdog.spent());
+    }
+
+    /// Carrera de escritores sobre el snapshot: acumulaciones concurrentes no
+    /// corrompen el fichero ni dejan temporales huérfanos, y el valor final
+    /// es el total acumulado (el mutex del estado serializa los `rename`, y
+    /// el último siempre refleja el acumulador más reciente).
+    #[test]
+    fn snapshot_survives_concurrent_accumulation() {
+        let dir = TempDir::new().expect("tempdir");
+        let clock = Arc::new(FakeClock::new(day("2026-12-07")));
+        // Umbral alto: ninguna acumulación del test cruza el umbral y no hay
+        // reacciones (WARN/notificación) que ensucien la observación.
+        let watchdog = watchdog(
+            1_000.0,
+            OnExceed::Log,
+            Some(&dir),
+            clock,
+            &NotifierSlot::default(),
+        );
+
+        const THREADS: usize = 8;
+        const EACH: usize = 50;
+        const COST: f64 = 0.0036;
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let watchdog = Arc::clone(&watchdog);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..EACH {
+                    watchdog.accumulate(COST);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("hilo de acumulación");
+        }
+
+        let bytes = std::fs::read(dir.path().join(SNAPSHOT_FILE)).expect("leer el snapshot final");
+        let snapshot: Snapshot = serde_json::from_slice(&bytes).expect("snapshot JSON íntegro");
+        let expected = (THREADS * EACH) as f64 * COST;
+        assert!(
+            (snapshot.spent_usd - expected).abs() < 1e-9,
+            "el snapshot final debe ser el total acumulado: {} ≠ {expected}",
+            snapshot.spent_usd
+        );
+        assert_eq!(snapshot.date, day("2026-12-07"));
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("leer tempdir")
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "solo el snapshot, sin temporales huérfanos: {leftovers:?}"
+        );
     }
 
     /// Con `persist: true` el snapshot se escribe; con `persist: false`, no

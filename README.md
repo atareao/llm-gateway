@@ -100,7 +100,7 @@ loopback por defecto.
 
 | Métrica | Tipo | Etiquetas |
 |---|---|---|
-| `llm_gateway_requests_total` | counter | `route`, `streaming`, `outcome` (`success`, `upstream_error`, `all_failed`) |
+| `llm_gateway_requests_total` | counter | `route`, `streaming`, `outcome` (`success`, `upstream_error`, `all_failed`, `degraded`) |
 | `llm_gateway_request_duration_seconds` | histogram | `route`, `streaming` |
 | `llm_gateway_failover_total` | counter | `route` |
 | `llm_gateway_backend_attempts_total` | counter | `route`, `backend`, `provider`, `result` |

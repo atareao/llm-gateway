@@ -13,6 +13,11 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
 /// expirar la ventana abierta se emite la notificación agregada.
 const EVENT_TICK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Tope de espera por la notificación de parada al cerrar: suficiente para
+/// que `notify-send` arranque y termine, sin colgar el cierre si no hay
+/// sesión D-Bus o el binario tarda.
+const NOTIFY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // La configuración se lee antes de instalar el subscriber: si falla, el
@@ -52,18 +57,19 @@ async fn main() -> Result<()> {
     // `notificaciones.desktop` lo pide (ausente ⇒ activo). Sin canal, todos
     // los eventos se descartan en silencio; un fallo posterior (sin sesión
     // D-Bus, headless…) nunca es error, solo log.
-    if state
+    let desktop = state
         .config
         .notificaciones
         .as_ref()
-        .is_none_or(|n| n.desktop)
-    {
+        .is_none_or(|n| n.desktop);
+    if desktop {
         state.notifier.install(Arc::new(NotifySend::system()));
     }
 
     // Ticker de coalescing (issue #80): agrega los cambios rápidos en una
-    // única notificación al expirar la ventana de eventos.
-    let event_ticker = {
+    // única notificación al expirar la ventana de eventos. Sin escritorio no
+    // hay canal: la tarea no existe y el cierre no tiene nada que abortar.
+    let event_ticker = desktop.then(|| {
         let event_notifier = Arc::clone(&state.event_notifier);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval_at(
@@ -75,7 +81,7 @@ async fn main() -> Result<()> {
                 event_notifier.tick();
             }
         })
-    };
+    });
 
     state
         .event_notifier
@@ -87,8 +93,16 @@ async fn main() -> Result<()> {
         .await
         .context("error en el servidor HTTP")?;
 
-    // El apagado ordenado completado es parte de `eventos.lifecycle`.
-    state.event_notifier.on_lifecycle(LifecycleEvent::Stopped);
+    // El apagado ordenado completado es parte de `eventos.lifecycle`. La
+    // notificación final se espera con tope corto: sin ella, el runtime se
+    // apagaría antes de que `notify-send` llegue a lanzarse y se perdería;
+    // el tope evita colgar el cierre si el binario tarda o no hay D-Bus.
+    if let Some(handle) = state
+        .event_notifier
+        .on_lifecycle_tracked(LifecycleEvent::Stopped)
+    {
+        let _ = tokio::time::timeout(NOTIFY_STOP_TIMEOUT, handle).await;
+    }
 
     // Apagado ordenado: primero se detiene el keep-alive para que ningún warmup
     // en vuelo registre señales contra instrumentos ya cerrados, y después se
@@ -103,10 +117,15 @@ async fn main() -> Result<()> {
     for handle in &quota_handles {
         handle.abort();
     }
-    event_ticker.abort();
+    if let Some(ticker) = &event_ticker {
+        ticker.abort();
+    }
     telemetry.flush();
     tracing::info!(
-        tasks = warmup_handles.len() + discovery_handles.len() + quota_handles.len() + 1,
+        tasks = warmup_handles.len()
+            + discovery_handles.len()
+            + quota_handles.len()
+            + usize::from(event_ticker.is_some()),
         "cierre ordenado completado"
     );
 

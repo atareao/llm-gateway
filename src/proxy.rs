@@ -374,19 +374,26 @@ async fn handle_chat_completions(
         && budget.should_degrade()
         && crate::budget::is_remote_first(route)
     {
-        tracing::warn!(
+        // Una sola lectura de cada valor: el log y la respuesta comparten el
+        // mismo snapshot del acumulador (evita locks duplicados).
+        let (spent, daily) = (budget.spent(), budget.daily_usd());
+        // `info`, no `warn`: el WARN coalescido de 60 s lo emite
+        // `react_if_over`; aquí sería uno por cada petición degradada.
+        tracing::info!(
             request_id = %request_id,
             route = %route.name,
-            spent_usd = budget.spent(),
-            daily_usd = budget.daily_usd(),
+            spent_usd = spent,
+            daily_usd = daily,
             "presupuesto diario agotado; degradando la ruta remota"
         );
+        // El tráfico degradado también se cuenta: outcome propio en las
+        // métricas de ruta. Antes del early-return saltaba `record_request`
+        // y el 429 era invisible en `/metrics`.
+        state
+            .metrics
+            .record_request(route_idx, streaming, Outcome::Degraded, started.elapsed());
         return with_request_id(
-            AppError::BudgetExceeded {
-                spent: budget.spent(),
-                daily: budget.daily_usd(),
-            }
-            .into_response(),
+            AppError::BudgetExceeded { spent, daily }.into_response(),
             &request_id,
         );
     }

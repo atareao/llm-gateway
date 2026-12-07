@@ -15,7 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::config::Eventos;
+use tokio::task::JoinHandle;
+
+use crate::config::{BackendKind, Eventos};
+use crate::providers::provider_name;
 
 /// Notificador de escritorio.
 ///
@@ -24,6 +27,17 @@ use crate::config::Eventos;
 pub trait DesktopNotifier: Send + Sync {
     /// Envía la notificación en background. Nunca bloquea ni propaga error.
     fn notify(&self, title: &str, body: &str);
+
+    /// Envía la notificación devolviendo la tarea que la ejecuta, para que el
+    /// llamador pueda esperarla con tope de tiempo (solo el cierre ordenado
+    /// lo usa, para no perder la notificación final al salir de `main`).
+    ///
+    /// Por defecto no hay tarea esperable (`None`): cubre a los dobles de
+    /// test y a cualquier envío síncrono.
+    fn notify_tracked(&self, title: &str, body: &str) -> Option<JoinHandle<()>> {
+        self.notify(title, body);
+        None
+    }
 }
 
 /// Ranura intercambiable del notificador activo.
@@ -57,14 +71,18 @@ impl NotifierSlot {
     /// Envía una notificación si hay notificador instalado; si no, la
     /// descarta en silencio (la ausencia de D-Bus nunca es un error).
     pub fn notify(&self, title: &str, body: &str) {
+        self.notify_tracked(title, body);
+    }
+
+    /// [`NotifierSlot::notify`] que devuelve la tarea de envío (si la hay)
+    /// para poder esperarla con tope de tiempo.
+    pub fn notify_tracked(&self, title: &str, body: &str) -> Option<JoinHandle<()>> {
         let notifier = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(notifier) = notifier {
-            notifier.notify(title, body);
-        }
+        notifier.and_then(|notifier| notifier.notify_tracked(title, body))
     }
 }
 
@@ -287,7 +305,15 @@ impl EventNotifier {
                     outgoing.push(change);
                 }
             }
-            if previous_free_tier != free_tier && self.toggles.tier_change {
+            // Un backend `static` es inferencia local: no es «pago» ni
+            // «free», así que un failover que entra o sale de él no anuncia
+            // cambio de tier (static→openrouter_free no es «pago → free»).
+            // El cambio de proveedor, ese sí, se notifica aparte.
+            if previous_free_tier != free_tier
+                && self.toggles.tier_change
+                && previous_provider != provider_name(BackendKind::Static)
+                && provider != provider_name(BackendKind::Static)
+            {
                 let change = format!(
                     "cambio de tier en la ruta '{route}': {} → {}",
                     tier_label(previous_free_tier),
@@ -351,14 +377,20 @@ impl EventNotifier {
 
     /// Notifica un evento del ciclo de vida (`eventos.lifecycle`).
     pub fn on_lifecycle(&self, event: LifecycleEvent) {
+        self.on_lifecycle_tracked(event);
+    }
+
+    /// [`EventNotifier::on_lifecycle`] que devuelve la tarea de envío (si la
+    /// hay) para que el cierre pueda esperarla con tope de tiempo.
+    pub fn on_lifecycle_tracked(&self, event: LifecycleEvent) -> Option<JoinHandle<()>> {
         if !self.toggles.lifecycle {
-            return;
+            return None;
         }
         let body = match event {
             LifecycleEvent::Started(addr) => format!("gateway escuchando en {addr}"),
             LifecycleEvent::Stopped => "gateway detenido".to_owned(),
         };
-        self.slot.notify("llm-gateway", &body);
+        self.slot.notify_tracked("llm-gateway", &body)
     }
 
     fn lock(&self) -> MutexGuard<'_, NotifierState> {
@@ -403,20 +435,25 @@ impl NotifySend {
 
 impl DesktopNotifier for NotifySend {
     fn notify(&self, title: &str, body: &str) {
+        self.notify_tracked(title, body);
+    }
+
+    fn notify_tracked(&self, title: &str, body: &str) -> Option<JoinHandle<()>> {
         // Fire-and-forget: `tokio::process` exige un runtime tokio (handlers y
         // `main` lo garantizan); fuera de él la notificación se descarta con
         // un log, sin pánico.
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::debug!(title = %title, "notificación descartada: sin runtime tokio");
-            return;
+            return None;
         };
         let program = self.program.clone();
         let title = title.to_owned();
         let body = body.to_owned();
         // La tarea vive en background: la petición que origina la notificación
         // no espera al binario. Cualquier fallo (binario ausente, sin sesión
-        // D-Bus, headless…) solo se registra, nunca se propaga.
-        handle.spawn(async move {
+        // D-Bus, headless…) solo se registra, nunca se propaga. El handle
+        // queda disponible para quien necesite esperar el envío (el cierre).
+        let task = handle.spawn(async move {
             match tokio::process::Command::new(&program)
                 .arg("-a")
                 .arg("llm-gateway")
@@ -447,6 +484,7 @@ impl DesktopNotifier for NotifySend {
                 }
             }
         });
+        Some(task)
     }
 }
 
@@ -670,6 +708,29 @@ mod tests {
             body.contains("tier"),
             "el cuerpo debe describir el tier: {body}"
         );
+    }
+
+    /// Failover static → openrouter_free: cambia el proveedor (se notifica),
+    /// pero no hay cambio de tier — un backend `static` no es «pago», así que
+    /// «pago → free» sería un anuncio falso.
+    #[test]
+    fn tier_change_suppressed_when_provider_is_static() {
+        let (notifier, fake) = notifier(toggles_all_on());
+        notifier.on_served_at(t0(), "code", "acme/one", "static", false);
+        notifier.on_served_at(t0(), "code", "acme/one", "openrouter", true);
+
+        let sent = fake.sent.lock().expect("lock fake notifier");
+        assert_eq!(
+            sent.len(),
+            1,
+            "solo el cambio de proveedor, sin tier falso: {sent:?}"
+        );
+        let (_, body) = &sent[0];
+        assert!(
+            body.contains("proveedor"),
+            "el failover sigue notificando el cambio de proveedor: {body}"
+        );
+        assert!(!body.contains("tier"), "sin cambio de tier: {body}");
     }
 
     #[test]

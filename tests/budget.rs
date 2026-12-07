@@ -208,6 +208,81 @@ async fn degrade_returns_429_after_threshold_for_remote_route() {
     );
 }
 
+/// El tráfico degradado aparece en `/metrics`: el 429 del watchdog se cuenta
+/// como `outcome="degraded"` en `llm_gateway_requests_total` (el early-return
+/// saltaba `record_request` y el 429 era invisible).
+///
+/// El meter es global del proceso, así que la ruta usa un nombre único para
+/// que sus series no mezclen el tráfico de otros tests del binario.
+#[tokio::test]
+async fn degraded_request_counts_in_metrics() {
+    ensure_api_key();
+    let (mock, hits) = spawn_paid_mock().await;
+    // Ruta remota con nombre propio (serie aislada del resto de tests).
+    let yaml = format!(
+        r#"route:
+  - name: degrade-metrics
+    backend:
+      - kind: openrouter_paid
+        profile: code
+        base_url: "{mock}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          allow: ["acme/flash-*"]
+
+budget:
+  daily_usd: 0.001
+  on_exceed: degrade
+  persist: false
+"#
+    );
+    let gateway = spawn_gateway(&yaml, None).await;
+
+    let first = post_chat(&gateway, "degrade-metrics").await;
+    assert_eq!(first.status(), reqwest::StatusCode::OK, "cruza el umbral");
+    let second = post_chat(&gateway, "degrade-metrics").await;
+    assert_eq!(
+        second.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "la segunda se degrada"
+    );
+
+    let metrics = reqwest::get(format!("{gateway}/metrics"))
+        .await
+        .expect("GET /metrics")
+        .text()
+        .await
+        .expect("cuerpo de /metrics");
+    let series = |outcome: &str| {
+        metrics
+            .lines()
+            .find(|line| {
+                line.starts_with("llm_gateway_requests_total")
+                    && line.contains(r#"route="degrade-metrics""#)
+                    && line.contains(r#"streaming="false""#)
+                    && line.contains(&format!(r#"outcome="{outcome}""#))
+            })
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<f64>().ok())
+    };
+    assert_eq!(
+        series("degraded"),
+        Some(1.0),
+        "el 429 del watchdog se cuenta como 'degraded': {metrics}"
+    );
+    assert_eq!(
+        series("success"),
+        Some(1.0),
+        "la atendida antes del umbral también: {metrics}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "el degrade no toca al proveedor"
+    );
+}
+
 /// Scenario «ruta local tras umbral»: con el umbral superado, la petición
 /// que resuelve a backend `static` (inferencia local) se atiende con
 /// normalidad.

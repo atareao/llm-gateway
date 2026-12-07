@@ -165,3 +165,8 @@ través del gateway completo, petición fallida que no notifica y toggle
 - El corte a mitad de stream (aborto del cliente) no emite evento ni acumula:
   el coste de ese stream parcial no se contabiliza (limitación documentada del
   ledger, heredada por el watchdog).
+- El snapshot se escribe de forma **síncrona** en el worker que completa la
+  petición (I/O de ~40 bytes bajo el mutex del estado; nits de review de la
+  auditoría). Aceptable por tamaño y cadencia; si se moviera a una tarea
+  dedicada, habría que conservar la serialización de escritores que hoy
+  garantiza ese mutex.
