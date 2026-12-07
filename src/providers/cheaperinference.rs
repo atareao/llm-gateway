@@ -66,6 +66,7 @@ pub fn parse_catalog(body: &str) -> Result<Vec<ProviderModel>, DiscoveryError> {
                     .as_ref()
                     .and_then(|p| p.output_per_million.as_ref()),
             ),
+            features: model.features,
         })
         .collect())
 }

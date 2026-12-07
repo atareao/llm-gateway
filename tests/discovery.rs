@@ -80,7 +80,7 @@ fn catalog() -> Value {
             {
                 "id": "deepseek/deepseek-r1:free",
                 "name": "DeepSeek R1",
-                "context_length": 64000,
+                "context_length": 200000,
                 "supported_parameters": ["tools", "tool_choice", "temperature"],
                 "pricing": {"prompt": "0", "completion": "0"}
             },
@@ -449,7 +449,7 @@ async fn real_discovery_records_catalog_and_profile_metrics() {
         .refresh()
         .await
         .expect("el refresco contra el mock debe funcionar");
-    let candidates = registry.expand(0, 0).await;
+    let candidates = registry.expand(0, 0, None).await;
     assert_eq!(
         candidates,
         vec!["deepseek/deepseek-r1:free".to_owned()],

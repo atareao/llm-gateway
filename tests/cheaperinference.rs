@@ -198,9 +198,9 @@ async fn or_chat_handler(State(mock): State<Arc<OrMock>>, body: Bytes) -> Respon
 /// Catálogo OpenRouter free de dos modelos elegibles.
 fn or_free_catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "dyn/bb:free", "name": "BB", "context_length": 1000,
+        {"id": "dyn/bb:free", "name": "BB", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -209,10 +209,10 @@ fn or_free_catalog() -> Value {
 /// `flash-a` es el más barato (blend 3.5 vs 5.5 USD/Mtok).
 fn or_paid_catalog() -> Value {
     json!({"data": [
-        {"id": "acme/flash-a", "name": "A", "context_length": 8000,
+        {"id": "acme/flash-a", "name": "A", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.000002", "completion": "0.000008"}},
-        {"id": "acme/flash-b", "name": "B", "context_length": 8000,
+        {"id": "acme/flash-b", "name": "B", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.000004", "completion": "0.000010"}}
     ]})
@@ -224,7 +224,7 @@ fn or_paid_catalog() -> Value {
 /// (`deepseek/deepseek-v3.1` → `deepseek-v3.1`) agrupa con CI sin aliases.
 fn or_deepseek_catalog() -> Value {
     json!({"data": [
-        {"id": "deepseek/deepseek-v3.1", "name": "DS", "context_length": 8000,
+        {"id": "deepseek/deepseek-v3.1", "name": "DS", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.00000125", "completion": "0.0000025"}}
     ]})
@@ -235,7 +235,7 @@ fn or_deepseek_catalog() -> Value {
 /// el alias `model_aliases` los junta.
 fn or_deepseek_chat_catalog() -> Value {
     json!({"data": [
-        {"id": "deepseek/deepseek-chat", "name": "DS", "context_length": 8000,
+        {"id": "deepseek/deepseek-chat", "name": "DS", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.00000125", "completion": "0.0000025"}}
     ]})
@@ -340,6 +340,22 @@ fn ci_catalog() -> Value {
             }
         ]
     })
+}
+
+/// Catálogo CI **solo de pago** (sin el free `beam-contributor`): para los
+/// tests de arbitraje de precio dentro de un grupo canónico, que con el
+/// free-first del change `add-dynamic-free-gate` quedarían cortocircuitados por
+/// cualquier candidato free del catálogo (el free se consume antes que el pago).
+fn ci_catalog_paid_only() -> Value {
+    let mut catalog = ci_catalog();
+    catalog["data"] = catalog["data"]
+        .as_array()
+        .expect("array de modelos CI")
+        .iter()
+        .filter(|model| model["is_free"] == json!(false))
+        .cloned()
+        .collect();
+    catalog
 }
 
 // ---------------------------------------------------------------------------
@@ -919,7 +935,7 @@ route:
 async fn mixed_group_natural_serves_cheaper_ci_first() {
     ensure_test_api_keys();
     let (or_base, or_mock) = spawn_or_mock(or_deepseek_catalog()).await;
-    let (ci_base, ci_mock) = spawn_ci(ci_catalog()).await;
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_paid_only()).await;
     let yaml = mixed_route_yaml()
         .replace("{or_base}", &or_base)
         .replace("{or_key}", OR_KEY_ENV)
@@ -1007,7 +1023,7 @@ async fn mixed_group_natural_fails_over_from_ci_to_openrouter() {
 async fn mixed_group_via_alias_serves_cheaper_ci_first() {
     ensure_test_api_keys();
     let (or_base, or_mock) = spawn_or_mock(or_deepseek_chat_catalog()).await;
-    let (ci_base, ci_mock) = spawn_ci(ci_catalog()).await;
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_paid_only()).await;
     let yaml = mixed_alias_route_yaml()
         .replace("{or_base}", &or_base)
         .replace("{or_key}", OR_KEY_ENV)

@@ -18,6 +18,8 @@ use serde_json::Value;
 
 use crate::config::{Capability, Eligibility};
 
+use std::time::Duration;
+
 // Fase RED: las firmas públicas existen para tipar los tests; la
 // implementación llega en GREEN (mismo patrón que `add-cheaperinference`).
 
@@ -35,7 +37,11 @@ pub struct Criteria {
 impl Criteria {
     /// Resuelve los criterios desde la configuración.
     pub fn from_eligibility(eligibility: &Eligibility) -> Self {
-        todo!("GREEN: criterios desde config")
+        Self {
+            capabilities: eligibility.capabilities.clone(),
+            min_context: eligibility.min_context,
+            exclude_unstable: eligibility.exclude_unstable,
+        }
     }
 }
 
@@ -58,13 +64,39 @@ pub struct CandidateFeatures {
 
 impl CandidateFeatures {
     /// Deriva las features de una entrada del catálogo de OpenRouter.
+    ///
+    /// Los modelos de chat de OpenRouter emiten SSE por defecto (no hay marca
+    /// de `streaming` en `supported_parameters`), así que `streaming` va a
+    /// `true`. `implicit_caching` se toma de `supported_parameters`, igual que
+    /// las capacidades declarables.
     pub fn from_openrouter(entry: &crate::discovery::ModelEntry) -> Self {
-        todo!("GREEN: features desde ModelEntry")
+        let params = entry.supported_parameters.as_deref().unwrap_or(&[]);
+        let has = |needle: &str| params.iter().any(|param| param == needle);
+        Self {
+            text: true,
+            tool_use: has("tools") && has("tool_choice"),
+            streaming: true,
+            structured_output: has("structured_outputs") || has("response_format"),
+            reasoning: has("reasoning") || has("reasoning_effort"),
+            implicit_caching: has("implicit_caching"),
+        }
     }
 
     /// Deriva las features de un modelo normalizado de CheaperInference.
+    ///
+    /// El parser de CI conserva su lista cruda de `features`
+    /// (`tool-use`, `structured-output`, `implicit-caching`, `reasoning`): lo
+    /// que el catálogo no declara queda a `false` (no declarado ⇒ no exigible).
     pub fn from_ci(model: &crate::providers::ProviderModel) -> Self {
-        todo!("GREEN: features desde ProviderModel")
+        let has = |needle: &str| model.features.iter().any(|feature| feature == needle);
+        Self {
+            text: true,
+            tool_use: model.tool_use,
+            streaming: model.streaming,
+            structured_output: has("structured-output"),
+            reasoning: has("reasoning"),
+            implicit_caching: has("implicit-caching"),
+        }
     }
 }
 
@@ -92,19 +124,51 @@ pub mod reasons {
 /// es elegible. El precio desconocido y la blacklist persistente se evalúan
 /// fuera (el llamante tiene el precio y el proveedor a mano).
 pub fn evaluate(
+    id: &str,
     features: &CandidateFeatures,
     context_length: Option<u32>,
     criteria: &Criteria,
     request_tokens: Option<u64>,
 ) -> Option<&'static str> {
-    todo!("GREEN: evaluación de criterios")
+    if criteria.exclude_unstable && is_unstable_id(id) {
+        return Some(reasons::UNSTABLE);
+    }
+    let declares = |capability: &Capability| match capability {
+        Capability::Text => features.text,
+        Capability::ToolUse => features.tool_use,
+        Capability::Streaming => features.streaming,
+        Capability::StructuredOutput => features.structured_output,
+        Capability::Reasoning => features.reasoning,
+    };
+    if criteria
+        .capabilities
+        .iter()
+        .any(|capability| !declares(capability))
+    {
+        return Some(reasons::CAPABILITIES);
+    }
+    // Sin `context_length` declarado se cuenta como 0 (misma semántica que la
+    // clasificación previa): no puede demostrar el mínimo.
+    let context = u64::from(context_length.unwrap_or(0));
+    if context < u64::from(criteria.min_context) {
+        return Some(reasons::MIN_CONTEXT);
+    }
+    if request_tokens.is_some_and(|needed| context < needed) {
+        return Some(reasons::REQUEST_CONTEXT);
+    }
+    None
 }
 
 /// `true` si el id del modelo es inestable: algún segmento (separado por `-`,
-/// tras quitar `vendor/` y el sufijo `:tag`) es `alpha`, `beta`, `preview` o
-/// `experimental`.
+/// tras quitar `vendor/` y el sufijo `:tag`) es exactamente `alpha`, `beta`,
+/// `preview` o `experimental`.
 pub fn is_unstable_id(id: &str) -> bool {
-    todo!("GREEN: detección de ids inestables")
+    const UNSTABLE_SEGMENTS: [&str; 4] = ["alpha", "beta", "preview", "experimental"];
+    // Sin vendor (todo antes del primer `/`) y sin sufijo de variante (`:tag`).
+    let bare = id.split('/').next_back().unwrap_or(id);
+    let bare = bare.split(':').next().unwrap_or(bare);
+    bare.split('-')
+        .any(|segment| UNSTABLE_SEGMENTS.contains(&segment))
 }
 
 /// Estimación conservadora de tokens de la petición a partir del cuerpo JSON.
@@ -114,7 +178,29 @@ pub fn is_unstable_id(id: &str) -> bool {
 /// contenido textual: sin estimación no se excluye a nadie por contexto de
 /// petición.
 pub fn estimate_request_tokens(body: &Value) -> Option<u64> {
-    todo!("GREEN: estimación de tokens")
+    let messages = body.get("messages")?.as_array()?;
+    let mut chars: u64 = 0;
+    let mut any_text = false;
+    for message in messages {
+        match message.get("content") {
+            // Contenido simple: cadena de texto.
+            Some(Value::String(text)) => {
+                any_text = true;
+                chars += text.chars().count() as u64;
+            }
+            // Contenido multiparte: se suman las partes `{"type": "text", ...}`.
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        any_text = true;
+                        chars += text.chars().count() as u64;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (any_text && chars > 0).then_some(chars / 4)
 }
 
 /// Datos de un candidato que participan en la reordenación por preferencias.
@@ -149,15 +235,33 @@ impl HealthLookup for () {
 
 /// Reordena `models` por preferencias **sin excluir a nadie**.
 ///
-/// Orden resultante: `implicit-caching` primero, luego los que no fallaron
-/// recientemente, luego menor latencia reciente (sin medición al final), y a
-/// igualdad se conserva el orden de entrada (que ya trae contexto desc y
-/// blend asc de la clasificación). Reordenación estable.
+/// Orden resultante: mejor salud reciente primero (sin fallos), luego
+/// `implicit-caching`, luego menor latencia reciente medida (sin medición al
+/// final), y a igualdad se conserva el orden de entrada (que ya trae contexto
+/// desc y blend asc de la clasificación). Reordenación estable.
 pub fn order_by_preference(
     models: Vec<PreferenceModel>,
     health: &dyn HealthLookup,
 ) -> Vec<PreferenceModel> {
-    todo!("GREEN: reordenación por preferencias")
+    let mut keyed: Vec<(u8, u8, (u8, Duration), PreferenceModel)> = models
+        .into_iter()
+        .map(|model| {
+            let failed = u8::from(health.recently_failed(&model.id));
+            let no_caching = u8::from(!model.features.implicit_caching);
+            let latency = match health.latency(&model.id) {
+                Some(measured) => (0u8, measured),
+                None => (1u8, Duration::ZERO),
+            };
+            (failed, no_caching, latency, model)
+        })
+        .collect();
+    keyed.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then(left.1.cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+    });
+    keyed.into_iter().map(|(_, _, _, model)| model).collect()
 }
 
 #[cfg(test)]
@@ -196,6 +300,7 @@ mod tests {
             is_free: true,
             input_price_per_m: 0.0,
             output_price_per_m: 0.0,
+            features: Vec::new(),
         }
     }
 
@@ -275,6 +380,7 @@ mod tests {
     #[test]
     fn evaluate_excludes_model_below_default_min_context() {
         let excluded = evaluate(
+            "m/model",
             &features(true, false),
             Some(100_000),
             &default_criteria(),
@@ -283,6 +389,7 @@ mod tests {
         assert_eq!(excluded, Some(reasons::MIN_CONTEXT));
         assert_eq!(
             evaluate(
+                "m/model",
                 &features(true, false),
                 Some(128_000),
                 &default_criteria(),
@@ -300,12 +407,24 @@ mod tests {
         eligibility.min_context = 1_000_000;
         let criteria = Criteria::from_eligibility(&eligibility);
         assert_eq!(
-            evaluate(&features(true, false), Some(262_144), &criteria, None),
+            evaluate(
+                "m/model",
+                &features(true, false),
+                Some(262_144),
+                &criteria,
+                None
+            ),
             Some(reasons::MIN_CONTEXT),
             "context-128k queda fuera con min_context 1M"
         );
         assert_eq!(
-            evaluate(&features(true, false), Some(1_000_000), &criteria, None),
+            evaluate(
+                "m/model",
+                &features(true, false),
+                Some(1_000_000),
+                &criteria,
+                None
+            ),
             None
         );
     }
@@ -315,6 +434,7 @@ mod tests {
     fn evaluate_requires_declared_tool_use() {
         assert_eq!(
             evaluate(
+                "m/model",
                 &features(false, false),
                 Some(200_000),
                 &default_criteria(),
@@ -332,7 +452,13 @@ mod tests {
         eligibility.capabilities = vec![Capability::Text];
         let criteria = Criteria::from_eligibility(&eligibility);
         assert_eq!(
-            evaluate(&features(false, false), Some(200_000), &criteria, None),
+            evaluate(
+                "m/model",
+                &features(false, false),
+                Some(200_000),
+                &criteria,
+                None
+            ),
             None,
             "con capabilities [text] el modelo sin tools es elegible"
         );
@@ -347,7 +473,7 @@ mod tests {
         let mut features = features(true, false);
         features.structured_output = false;
         assert_eq!(
-            evaluate(&features, Some(200_000), &criteria, None),
+            evaluate("m/model", &features, Some(200_000), &criteria, None),
             Some(reasons::CAPABILITIES)
         );
     }
@@ -359,11 +485,18 @@ mod tests {
         eligibility.exclude_unstable = true;
         let criteria = Criteria::from_eligibility(&eligibility);
         assert_eq!(
-            evaluate(&features(true, false), Some(200_000), &criteria, None),
+            evaluate(
+                "tinsel-alpha",
+                &features(true, false),
+                Some(200_000),
+                &criteria,
+                None
+            ),
             Some(reasons::UNSTABLE)
         );
         assert_eq!(
             evaluate(
+                "m/model",
                 &features(true, false),
                 Some(200_000),
                 &default_criteria(),
@@ -400,6 +533,7 @@ mod tests {
     fn evaluate_excludes_candidate_smaller_than_request_estimate() {
         assert_eq!(
             evaluate(
+                "m/model",
                 &features(true, false),
                 Some(262_144),
                 &default_criteria(),
@@ -409,6 +543,7 @@ mod tests {
         );
         assert_eq!(
             evaluate(
+                "m/model",
                 &features(true, false),
                 Some(500_000),
                 &default_criteria(),
@@ -419,6 +554,7 @@ mod tests {
         );
         assert_eq!(
             evaluate(
+                "m/model",
                 &features(true, false),
                 Some(262_144),
                 &default_criteria(),
@@ -515,7 +651,10 @@ mod tests {
     fn order_by_preference_prefers_lower_latency_then_input_order() {
         let health = FakeHealth {
             failed: Vec::new(),
-            latency: vec![("lento", Duration::from_millis(900))],
+            latency: vec![
+                ("lento", Duration::from_millis(900)),
+                ("rapido", Duration::from_millis(10)),
+            ],
         };
         let ordered = order_by_preference(
             vec![
@@ -525,9 +664,12 @@ mod tests {
             ],
             &health,
         );
-        assert_eq!(ordered[0].id, "rapido");
-        assert_eq!(ordered[1].id, "sin-medir", "sin medición: orden de entrada");
-        assert_eq!(ordered[2].id, "lento");
+        assert_eq!(ordered[0].id, "rapido", "la menor latencia medida primero");
+        assert_eq!(ordered[1].id, "lento", "la latencia mayor, después");
+        assert_eq!(
+            ordered[2].id, "sin-medir",
+            "sin medición: al final, orden de entrada"
+        );
     }
 
     /// La reordenación no excluye: mismos modelos de entrada y salida.

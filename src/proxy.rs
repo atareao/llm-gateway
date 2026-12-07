@@ -23,7 +23,7 @@
 //! `tool_choice` tampoco se aplica en streaming: los `tool_calls` llegarían como
 //! deltas SSE y detectarlos obligaría a bufferizar, rompiendo el passthrough.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -553,6 +553,7 @@ async fn expand_backends(
     route_idx: usize,
     route: &Route,
     requires_tool_call: bool,
+    request_tokens: Option<u64>,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     // El salto del tier free por el gate se cuenta una sola vez por petición y
@@ -562,8 +563,15 @@ async fn expand_backends(
         match backend.kind {
             BackendKind::CheaperInference => {
                 candidates.extend(
-                    expand_cheaperinference(state, route_idx, slot, backend, requires_tool_call)
-                        .await,
+                    expand_cheaperinference(
+                        state,
+                        route_idx,
+                        slot,
+                        backend,
+                        requires_tool_call,
+                        request_tokens,
+                    )
+                    .await,
                 );
             }
             BackendKind::OpenrouterFree | BackendKind::OpenrouterPaid => {
@@ -572,7 +580,11 @@ async fn expand_backends(
                 }
                 let cooldown = state.discovery.cooldown(route_idx, slot);
                 // Un candidato ligero por modelo elegible.
-                for model in state.discovery.expand(route_idx, slot).await {
+                for model in state
+                    .discovery
+                    .expand(route_idx, slot, request_tokens)
+                    .await
+                {
                     candidates.push(
                         Candidate::from_backend(slot, backend)
                             .with_model(model)
@@ -609,6 +621,7 @@ async fn expand_cheaperinference(
     slot: usize,
     backend: &Backend,
     requires_tool_call: bool,
+    request_tokens: Option<u64>,
 ) -> Vec<Candidate> {
     // CheaperInference exige API key (Bearer): sin `api_key_env` declarado o
     // sin valor resoluble, el backend se excluye y el resto de la ruta sigue.
@@ -665,19 +678,57 @@ async fn expand_cheaperinference(
         Duration::from_millis(crate::config::DEFAULT_BLACKLIST_COOLDOWN_MS),
         crate::config::Discovery::blacklist_cooldown,
     );
-    // Filtro como hoy: blacklist global y, si la petición exige tool call,
-    // solo candidatos con `tool_use` (D3).
+    // Criterios globales de elegibilidad (change `add-dynamic-free-gate`):
+    // capacidades declaradas, contexto declarado y de la petición estimada, ids
+    // inestables si se excluyen y precio conocido obligatorio. Además, como
+    // hoy: blacklist global y, si la petición exige tool call, solo candidatos
+    // con `tool_use` (D3).
+    let criteria =
+        crate::discovery::resolve_criteria(&state.config.free_gate, backend.discovery.as_ref());
     let ids: Vec<String> = models
         .iter()
         .filter(|model| !requires_tool_call || model.tool_use)
+        .filter(|model| {
+            let features = crate::free_gate::CandidateFeatures::from_ci(model);
+            crate::free_gate::evaluate(
+                &model.id,
+                &features,
+                model.context_length,
+                &criteria,
+                request_tokens,
+            )
+            .is_none()
+        })
+        .filter(|model| model.input_price_per_m.is_finite() && model.output_price_per_m.is_finite())
         .map(|model| model.id.clone())
         .collect();
     let ids = state.discovery.blacklist().retain_eligible(&ids);
+    // Criterios de preferencia (change `add-dynamic-free-gate`): implicit-
+    // caching y salud reciente; reordenación estable que no excluye.
     let by_id: HashMap<&str, &crate::providers::ProviderModel> = models
         .iter()
         .map(|model| (model.id.as_str(), model))
         .collect();
-
+    let ids: Vec<String> = {
+        let preferences: Vec<crate::free_gate::PreferenceModel> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let model = by_id.get(id.as_str())?;
+                Some(crate::free_gate::PreferenceModel {
+                    id,
+                    features: crate::free_gate::CandidateFeatures::from_ci(model),
+                    context_length: model.context_length,
+                })
+            })
+            .collect();
+        crate::free_gate::order_by_preference(
+            preferences,
+            &crate::discovery::BlacklistHealth(state.discovery.blacklist()),
+        )
+        .into_iter()
+        .map(|model| model.id)
+        .collect()
+    };
     let api_base = crate::providers::cheaperinference::api_base(&backend.base_url);
     ids.into_iter()
         .filter_map(|id| {
@@ -700,11 +751,13 @@ async fn expand_cheaperinference(
         .collect()
 }
 
-/// Arbitraje de precio de los candidatos dinámicos (D3): asigna la identidad
-/// canónica de cada candidato, agrupa por ella y ordena por precio blend
-/// ascendente (`is_free` primero, desempate por orden de config), conservando
-/// cada grupo la posición de su primer candidato en el orden de expansión. Los
-/// candidatos estáticos no participan.
+/// Arbitraje de precio y orden de consumo de los candidatos dinámicos (D3 y
+/// change `add-dynamic-free-gate`): asigna la identidad canónica de cada
+/// candidato, agrupa por ella y fija el orden de consumo —los grupos con
+/// candidatos free delante (ordenados por `free_gate.free_priority`), el pago
+/// después conservando su orden de expansión—. Los candidatos estáticos no
+/// participan en el arbitraje y quedan tras todo el free: el salto a pago solo
+/// llega cuando ningún proveedor free queda por consumir.
 fn arbitrate_candidates(
     state: &AppState,
     route: &Route,
@@ -721,10 +774,13 @@ fn arbitrate_candidates(
             continue;
         }
         // Precio real del candidato (CI lo trae de su catálogo; OpenRouter lo
-        // resuelve contra su snapshot). Un precio desconocido es `∞`: jamás
-        // `0`, para que no gane el grupo como «gratuito».
-        let price = candidate_price(state, candidate);
-        let (pin, pout) = price.unwrap_or((f64::INFINITY, f64::INFINITY));
+        // resuelve contra su snapshot). Un precio desconocido EXCLUYE al
+        // candidato (change `add-dynamic-free-gate`: precio conocido
+        // obligatorio); ya no se degrada a `∞` para intentarlo el último.
+        let Some(price) = candidate_price(state, candidate) else {
+            continue;
+        };
+        let (pin, pout) = price;
         dynamic.push((
             position,
             ArbitrationCandidate {
@@ -735,7 +791,7 @@ fn arbitrate_candidates(
                 ),
                 provider: candidate.provider,
                 model_id: candidate.model.clone(),
-                is_free: price == Some((0.0, 0.0)),
+                is_free: price == (0.0, 0.0),
                 input_price_per_m: pin,
                 output_price_per_m: pout,
                 config_order: candidate.slot,
@@ -746,6 +802,55 @@ fn arbitrate_candidates(
     if dynamic.is_empty() {
         return slots.into_iter().flatten().collect();
     }
+
+    // Orden de consumo global (change `add-dynamic-free-gate`): los grupos con
+    // candidatos free delante —ordenados por `free_gate.free_priority`, y sin
+    // ella en el orden de expansión de siempre— y los de pago detrás. Dentro
+    // de grupo el arbitraje por precio sigue vivo: el free de un grupo nunca
+    // cede ante el pago del mismo canónico.
+    let mut free_positions: HashSet<usize> = dynamic
+        .iter()
+        .filter(|(_, candidate)| candidate.is_free)
+        .map(|(position, _)| *position)
+        .collect();
+    let mut paid_positions: Vec<usize> = dynamic
+        .iter()
+        .filter(|(_, candidate)| !candidate.is_free)
+        .map(|(position, _)| *position)
+        .collect();
+    paid_positions.sort_unstable();
+
+    let arbitrated = crate::providers::arbitrate(
+        dynamic
+            .iter()
+            .map(|(_, candidate)| candidate.clone())
+            .collect(),
+        &state.config.free_gate.free_priority,
+    );
+    let (free_part, mut paid_part): (Vec<_>, Vec<_>) = arbitrated
+        .into_iter()
+        .partition(|candidate| candidate.is_free);
+    debug_assert_eq!(
+        free_part.len(),
+        free_positions.len(),
+        "un candidato free por posición free de la expansión"
+    );
+    debug_assert_eq!(
+        paid_part.len(),
+        paid_positions.len(),
+        "un candidato de pago por posición de pago de la expansión"
+    );
+    // Los grupos de pago conservan el orden de expansión (failover estable
+    // entre grupos, como antes del change): reordenación estable por la
+    // primera aparición del grupo canónico, que no altera el orden interno
+    // que el arbitraje ya fijó por precio.
+    let mut group_first: HashMap<&str, usize> = HashMap::new();
+    for (position, candidate) in &dynamic {
+        group_first
+            .entry(candidate.canonical.as_str())
+            .or_insert(*position);
+    }
+    paid_part.sort_by_key(|candidate| group_first[&*candidate.canonical]);
 
     // Plantilla por backend de origen (`slot`): el candidato arbitrado puede
     // provenir de otro slot (mismo canónico servido por varios proveedores), y
@@ -760,43 +865,50 @@ fn arbitrate_candidates(
             .entry(candidate.slot)
             .or_insert_with(|| candidate.clone());
     }
-    let positions: Vec<usize> = dynamic.iter().map(|(position, _)| *position).collect();
-    let arbitrated = crate::providers::arbitrate(
-        dynamic
-            .into_iter()
-            .map(|(_, candidate)| candidate)
-            .collect(),
-    );
-    debug_assert_eq!(
-        positions.len(),
-        arbitrated.len(),
-        "el arbitraje debe devolver un candidato por posición de entrada"
-    );
-    for (position, arbitrated) in positions.into_iter().zip(arbitrated) {
-        // El candidato arbitrado determina el backend de origen
-        // (`config_order`): un mismo canónico puede provenir de varios
-        // backends y el orden dentro del grupo los cruza.
+    let rebuild = |arbitrated: &ArbitrationCandidate| -> Candidate {
         let template = templates
             .get(&arbitrated.config_order)
             .expect("slot de origen");
-        let rebuilt = match route.backend[arbitrated.config_order].kind {
+        match route.backend[arbitrated.config_order].kind {
             // CheaperInference trae el precio en su catálogo: se fija en el
             // candidato (puede ser otro modelo del grupo, no el de la
             // plantilla), solo si es conocido.
             BackendKind::CheaperInference => template
                 .clone()
-                .with_model(arbitrated.model_id)
+                .with_model(arbitrated.model_id.clone())
                 .with_prices(known_prices(
                     arbitrated.input_price_per_m,
                     arbitrated.output_price_per_m,
                 )),
             // OpenRouter no: `candidate_price` resuelve contra el snapshot con
             // el modelo final (`model_price`), como antes del arbitraje.
-            _ => template.clone().with_model(arbitrated.model_id),
-        };
-        slots[position] = Some(rebuilt);
+            _ => template.clone().with_model(arbitrated.model_id.clone()),
+        }
+    };
+
+    // Lista final: todo el free delante (orden de consumo del tier free) y,
+    // detrás, los estáticos y los grupos de pago en su orden de expansión. Los
+    // candidatos de pago arbitrados se reescriben sobre las posiciones de pago
+    // de menor a mayor índice, de modo que el orden final respeta el orden de
+    // consumo aunque el pago no fuera el último en la config.
+    let mut paid_by_position: HashMap<usize, Candidate> = paid_positions
+        .into_iter()
+        .zip(paid_part.iter().map(&rebuild))
+        .collect();
+    let mut final_candidates: Vec<Candidate> = free_part.iter().map(&rebuild).collect();
+    for (position, candidate) in slots.into_iter().enumerate() {
+        if free_positions.remove(&position) {
+            // Posición free: el candidato ya se consumió al frente.
+            continue;
+        }
+        if let Some(rebuilt) = paid_by_position.remove(&position) {
+            final_candidates.push(rebuilt);
+        } else if let Some(original) = candidate {
+            // Estático o dinámico con precio desconocido: orden de expansión.
+            final_candidates.push(original);
+        }
     }
-    slots.into_iter().flatten().collect()
+    final_candidates
 }
 
 /// Precio (`pin`, `pout`) si ambos lados son **conocidos** (finitos); `None`
@@ -972,7 +1084,7 @@ async fn read_quota_body(mut response: reqwest::Response) -> Option<Value> {
 ///
 /// Solo se invoca para respuestas `429` de un backend del tier free que ya se
 /// van a descartar (son reintentables), así que consumir su cuerpo es seguro.
-async fn detect_daily_quota(state: &AppState, response: reqwest::Response) {
+async fn detect_daily_quota(state: &AppState, provider: &str, response: reqwest::Response) {
     let headers = response.headers().clone();
     let reset_ms = quota_reset_epoch_ms(&headers);
     let header_daily = headers_show_daily_exhaustion(&headers, reset_ms);
@@ -990,8 +1102,11 @@ async fn detect_daily_quota(state: &AppState, response: reqwest::Response) {
     let Some(deadline) = crate::discovery::quota_deadline(reset_ms) else {
         return;
     };
-    state.discovery.open_quota_gate(deadline);
-    tracing::warn!("429 de cuota diaria free; gate abierto hasta el reset");
+    state.discovery.open_quota_gate(provider, deadline);
+    tracing::warn!(
+        provider = %provider,
+        "429 de cuota diaria free; gate del proveedor abierto hasta el reset"
+    );
 }
 
 /// Recorre la cadena de backends de `route` en orden hasta obtener una
@@ -1036,8 +1151,12 @@ async fn route_with_failover(
     let mut no_tool_call_seen = false;
 
     // Los backends dinámicos se expanden en su posición a modelos concretos y
-    // el filtro de tool call se aplica en la propia expansión (D3).
-    let candidates = expand_backends(state, route_idx, route, requires_tool_call).await;
+    // el filtro de tool call se aplica en la propia expansión (D3). La
+    // estimación de tokens de la petición (change `add-dynamic-free-gate`) se
+    // calcula una sola vez y alimenta el criterio de contexto suficiente.
+    let request_tokens = crate::free_gate::estimate_request_tokens(body);
+    let candidates =
+        expand_backends(state, route_idx, route, requires_tool_call, request_tokens).await;
 
     for candidate in &candidates {
         considered += 1;
@@ -1105,7 +1224,7 @@ async fn route_with_failover(
                     && candidate.respect_daily_quota
                     && status == StatusCode::TOO_MANY_REQUESTS
                 {
-                    detect_daily_quota(state, response).await;
+                    detect_daily_quota(state, candidate.provider, response).await;
                 }
                 state.metrics.record_attempt(
                     route_idx,
@@ -2472,18 +2591,23 @@ route:
             .catalog("http://dynamic.test/v1")
             .expect("caché del backend dinámico")
             .seed(vec![
-                eligible_model("alpha/one:free", 2000),
-                eligible_model("beta/two:free", 4000),
+                eligible_model("alpha/one:free", 200_000),
+                eligible_model("beta/two:free", 200_000),
             ]);
 
         let route = &state.config.route[0];
-        let candidates = expand_backends(&state, 0, route, false).await;
+        let candidates = expand_backends(&state, 0, route, false, None).await;
 
         assert_eq!(candidates.len(), 3, "estático + dos modelos del catálogo");
 
-        let static_candidate = &candidates[0];
+        // Orden de consumo (change `add-dynamic-free-gate`): los candidatos
+        // free van delante de cualquier pago/estático; el estático cierra la
+        // lista aunque su slot sea el primero de la config.
+        let static_candidate = candidates
+            .iter()
+            .find(|candidate| candidate.model == "local/static")
+            .expect("el estático sigue en la lista");
         assert_eq!(static_candidate.slot, 0);
-        assert_eq!(static_candidate.model, "local/static");
         assert_eq!(static_candidate.base_url, "http://static.test/v1");
         assert_eq!(static_candidate.timeout_ms, Some(9000));
         assert_eq!(static_candidate.api_key_env.as_deref(), Some("STATIC_KEY"));
@@ -2494,14 +2618,14 @@ route:
 
         // `overrides.include` fuerza `beta/two:free` al principio del perfil.
         assert_eq!(
-            candidates[1..]
+            candidates[..2]
                 .iter()
                 .map(|candidate| candidate.model.as_str())
                 .collect::<Vec<_>>(),
             ["beta/two:free", "alpha/one:free"],
-            "los dinámicos se expanden en su posición y en orden de clasificación"
+            "los free se consumen antes que el estático, en orden de clasificación"
         );
-        for candidate in &candidates[1..] {
+        for candidate in &candidates[..2] {
             assert_eq!(candidate.slot, 1, "mismo backend dinámico");
             assert_eq!(candidate.base_url, "http://dynamic.test/v1");
             assert_eq!(candidate.timeout_ms, Some(5000), "timeout arrastrado");
@@ -2949,11 +3073,11 @@ route:
             .expect("caché del backend de pago")
             .seed(vec![
                 paid_model("acme/flash-b", "0.1", 128_000),
-                paid_model("acme/flash-a", "0.04", 8_000),
+                paid_model("acme/flash-a", "0.04", 128_000),
             ]);
 
         let route = &state.config.route[0];
-        let candidates = expand_backends(&state, 0, route, false).await;
+        let candidates = expand_backends(&state, 0, route, false, None).await;
 
         assert_eq!(
             candidates
@@ -2983,7 +3107,7 @@ route:
             "el estático final es el siguiente backend"
         );
 
-        let again = expand_backends(&state, 0, route, false).await;
+        let again = expand_backends(&state, 0, route, false, None).await;
         assert_eq!(
             again[0].model, "acme/flash-a",
             "sin rotación el primer candidato es el mismo en expansiones sucesivas"
@@ -3018,7 +3142,7 @@ route:
             .seed(vec![paid_model("acme/flash-a", "0.04", 8_000)]);
 
         let route = &state.config.route[0];
-        let candidates = expand_backends(&state, 0, route, false).await;
+        let candidates = expand_backends(&state, 0, route, false, None).await;
 
         assert_eq!(
             candidates.len(),
@@ -3918,7 +4042,9 @@ route:
             id: id.to_owned(),
             name: None,
             description: None,
-            context_length: Some(8_000),
+            // Por encima del `min_context` global (128000): estos tests no
+            // ejercitan el criterio de contexto.
+            context_length: Some(200_000),
             pricing: Some(Pricing {
                 prompt: Some(json!(prompt)),
                 completion: Some(json!(completion)),

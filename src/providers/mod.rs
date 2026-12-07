@@ -37,6 +37,11 @@ pub struct ProviderModel {
     pub input_price_per_m: f64,
     /// Precio efectivo de salida en USD/1M (NO el de lista con descuento).
     pub output_price_per_m: f64,
+    /// Etiquetas crudas de capacidades del catálogo de origen (solo
+    /// CheaperInference las rellena: `tool-use`, `structured-output`,
+    /// `implicit-caching`, `reasoning`). Los criterios de elegibilidad las
+    /// consultan para capacidades más finas que `tool_use`/`streaming`.
+    pub features: Vec<String>,
 }
 
 /// Proveedor de modelos (D1): obtención normalizada del catálogo.
@@ -200,41 +205,81 @@ impl ArbitrationCandidate {
     }
 }
 
-/// Arbitraje de precio (D3): agrupa los candidatos por identidad canónica,
-/// ordena cada grupo por precio (blend del ledger ascendente, `is_free`
-/// primero, desempate por orden de config) y devuelve los grupos en la posición
-/// del primer candidato del orden de expansión original (failover estable entre
-/// grupos). Los candidatos no disponibles no participan.
+/// Arbitraje de precio (D3) y orden de consumo del tier free (change
+/// `add-dynamic-free-gate`): agrupa los candidatos por identidad canónica y
+/// ordena los grupos —los que tienen candidatos free delante, por el rank
+/// mínimo de `free_priority` entre sus free; los de pago después, en su orden
+/// de expansión—. Dentro de cada grupo: free antes que pago, entre free el
+/// rank de `free_priority`, y a continuación el arbitraje por precio (blend
+/// ascendente) con desempate por orden de config. Los candidatos no
+/// disponibles no participan.
 ///
 /// El ordenamiento es estable: a igualdad de grupo, precio y orden de config
 /// (p. ej. varios modelos del mismo backend) se conserva el orden de entrada.
-pub fn arbitrate(candidates: Vec<ArbitrationCandidate>) -> Vec<ArbitrationCandidate> {
-    // Posición del grupo de cada identidad canónica: la del primer candidato
-    // disponible que la declara, en orden de expansión.
-    let mut group_positions: HashMap<String, usize> = HashMap::new();
+pub fn arbitrate(
+    candidates: Vec<ArbitrationCandidate>,
+    free_priority: &[String],
+) -> Vec<ArbitrationCandidate> {
+    // Rank de un proveedor en `free_priority`: los no listados van después de
+    // todos los listados (empatados entre sí por orden de expansión).
+    let rank = |provider: &str| {
+        free_priority
+            .iter()
+            .position(|name| name == provider)
+            .unwrap_or(free_priority.len())
+    };
+
     let mut available: Vec<ArbitrationCandidate> = candidates
         .into_iter()
         .filter(|candidate| candidate.available)
         .collect();
-    let mut next_group = 0usize;
-    for candidate in &available {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            group_positions.entry(candidate.canonical.clone())
-        {
-            entry.insert(next_group);
-            next_group += 1;
+
+    // Por grupo canónico: posición de su primer candidato en el orden de
+    // expansión (desempate de grupos) y rank free mínimo entre sus candidatos
+    // free (orden de consumo de los grupos free). Un grupo sin candidatos free
+    // no aparece en `group_free_rank`: es un grupo de pago. Claves en propiedad
+    // para poder ordenar `available` después sin pelear con el préstamo.
+    let mut group_position: HashMap<String, usize> = HashMap::new();
+    let mut group_free_rank: HashMap<String, usize> = HashMap::new();
+    for (index, candidate) in available.iter().enumerate() {
+        group_position
+            .entry(candidate.canonical.clone())
+            .or_insert(index);
+        if candidate.is_free {
+            let provider_rank = rank(candidate.provider);
+            group_free_rank
+                .entry(candidate.canonical.clone())
+                .and_modify(|current| *current = (*current).min(provider_rank))
+                .or_insert(provider_rank);
         }
     }
 
-    // Clave de orden: (posición del grupo, free primero, blend asc, orden de
-    // config asc). `sort_by` es estable: los empates restantes (mismo grupo y
-    // backend, mismo precio) conservan el orden de expansión.
+    // Clave de orden: (tier del grupo, rank free del grupo, posición del
+    // grupo, free primero, rank propio del free, blend asc, orden de config
+    // asc). El rank propio solo ordena a los free: los de pago de un mismo
+    // grupo siguen arbitrándose por precio (el rank de un grupo de pago es
+    // irrelevante y no debe vencer al precio). `sort_by` es estable: los
+    // empates restantes (mismo grupo y backend, mismo precio) conservan el
+    // orden de expansión.
     available.sort_by(|a, b| {
-        let group_a = group_positions[&a.canonical];
-        let group_b = group_positions[&b.canonical];
-        group_a
-            .cmp(&group_b)
+        let tier_a = u8::from(!group_free_rank.contains_key(&a.canonical));
+        let tier_b = u8::from(!group_free_rank.contains_key(&b.canonical));
+        tier_a
+            .cmp(&tier_b)
+            .then_with(|| {
+                let rank_a = group_free_rank.get(&a.canonical).copied();
+                let rank_b = group_free_rank.get(&b.canonical).copied();
+                rank_a.unwrap_or(0).cmp(&rank_b.unwrap_or(0))
+            })
+            .then_with(|| group_position[&a.canonical].cmp(&group_position[&b.canonical]))
             .then_with(|| b.is_free.cmp(&a.is_free))
+            .then_with(|| {
+                let rank_a = a.is_free.then(|| rank(a.provider));
+                let rank_b = b.is_free.then(|| rank(b.provider));
+                rank_a
+                    .unwrap_or(usize::MAX)
+                    .cmp(&rank_b.unwrap_or(usize::MAX))
+            })
             .then_with(|| a.blend().total_cmp(&b.blend()))
             .then_with(|| a.config_order.cmp(&b.config_order))
     });
