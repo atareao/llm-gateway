@@ -1088,3 +1088,158 @@ route:
         "el catálogo y el chat deben pedir exactamente las rutas /v1"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Exclusión por configuración (change `add-cheaperinference-model-exclusions`)
+// ---------------------------------------------------------------------------
+
+/// Catálogo CI con un modelo excluido y otro elegible.
+fn ci_catalog_with_excluded() -> Value {
+    json!({
+        "object": "list",
+        "data": [
+            {
+                "id": "beam-contributor",
+                "context_length": 128000,
+                "type": "text",
+                "capabilities": {"vision": false, "video": false,
+                                 "reasoning": true, "streaming": true,
+                                 "image_generation": false, "image_edit": false},
+                "features": ["reasoning", "tool-use", "structured-output"],
+                "is_free": true,
+                "pricing": {
+                    "input_per_million": "0.000000",
+                    "output_per_million": "0.000000",
+                    "discount_percent": "0.00"
+                }
+            },
+            {
+                "id": "deepseek-v3.1",
+                "context_length": 128000,
+                "type": "text",
+                "capabilities": {"vision": false, "video": false,
+                                 "reasoning": true, "streaming": true,
+                                 "image_generation": false, "image_edit": false},
+                "features": ["tool-use", "reasoning", "context-128k"],
+                "is_free": false,
+                "pricing": {
+                    "input_per_million": "0.812500",
+                    "output_per_million": "1.625000",
+                    "discount_percent": "35.00",
+                    "list_input_per_million": "1.250000",
+                    "list_output_per_million": "2.500000"
+                }
+            }
+        ]
+    })
+}
+
+/// Scenario: modelo excluido por `discovery.overrides.exclude` no es candidato.
+///
+/// - Given un backend `cheaperinference` con `discovery.overrides.exclude: ["beam-contributor"]`
+/// - When el catálogo de CI ofrece `beam-contributor` y `deepseek-v3.1`
+/// - Then `beam-contributor` no aparece entre los candidatos del backend
+/// - And se incrementa la métrica de exclusión con motivo `config_exclude`
+#[tokio::test]
+async fn excluded_model_not_candidate_and_metrics_incremented() {
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_with_excluded()).await;
+    let yaml = r#"
+route:
+  - name: ci-exclude
+    backend:
+      - kind: cheaperinference
+        base_url: "{ci_base}"
+        api_key_env: "{ci_key}"
+        discovery:
+          refresh_interval_ms: 300000
+          overrides:
+            exclude: ["beam-contributor"]
+"#;
+    let gateway = spawn_gateway(yaml, &ci_base, "", "").await;
+
+    // El free `beam-contributor` está excluido, debe servir el de pago `deepseek-v3.1`
+    let response = chat(&gateway, "ci-exclude").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = backend_header(&response);
+    assert!(
+        served.contains("deepseek-v3.1"),
+        "el modelo excluido no debe ser candidato: {served}"
+    );
+    assert!(
+        !served.contains("beam-contributor"),
+        "beam-contributor no debe ser servido: {served}"
+    );
+    assert_eq!(
+        ci_mock.count("deepseek-v3.1"),
+        1,
+        "el modelo no excluido debe atender la petición"
+    );
+    assert_eq!(
+        ci_mock.count("beam-contributor"),
+        0,
+        "el modelo excluido no debe recibir ningún intento"
+    );
+
+    // Métrica de exclusión por configuración
+    let body = get_metrics(&gateway).await;
+    assert!(
+        series_value(
+            &body,
+            &[
+                "llm_gateway_candidate_exclusions_total",
+                r#"reason="config_exclude""#,
+            ]
+        )
+        .is_some_and(|value| value.parse::<u64>() == Ok(1)),
+        "falta la exclusión con motivo config_exclude:\n{body}"
+    );
+}
+
+/// Scenario: exclusión ausente o vacía no descarta nada.
+///
+/// - Given un backend `cheaperinference` sin `discovery.overrides` (o con `exclude` vacío)
+/// - When se expande su catálogo
+/// - Then todos los modelos elegibles permanecen como candidatos
+#[tokio::test]
+async fn empty_or_missing_exclude_does_not_discard() {
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_with_excluded()).await;
+    let yaml = r#"
+route:
+  - name: ci-no-exclude
+    backend:
+      - kind: cheaperinference
+        base_url: "{ci_base}"
+        api_key_env: "{ci_key}"
+        discovery:
+          refresh_interval_ms: 300000
+"#;
+    let gateway = spawn_gateway(yaml, &ci_base, "", "").await;
+
+    // Sin exclusión, el free `beam-contributor` (blend 0) debe ser el primero
+    let response = chat(&gateway, "ci-no-exclude").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = backend_header(&response);
+    assert!(
+        served.contains("beam-contributor"),
+        "sin exclusión el free es el primero: {served}"
+    );
+    assert_eq!(
+        ci_mock.count("beam-contributor"),
+        1,
+        "el free no excluido debe atender la petición"
+    );
+
+    // Sin métrica de config_exclude
+    let body = get_metrics(&gateway).await;
+    assert!(
+        series_value(
+            &body,
+            &[
+                "llm_gateway_candidate_exclusions_total",
+                r#"reason="config_exclude""#,
+            ]
+        )
+        .is_none_or(|value| value.parse::<u64>() == Ok(0)),
+        "no debe haber exclusiones config_exclude sin configuración:\n{body}"
+    );
+}
