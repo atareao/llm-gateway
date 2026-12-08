@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -136,6 +137,112 @@ async fn spawn_dynamic_backend(catalog: Value) -> (String, Arc<DynamicBackendMoc
         axum::serve(listener, app).await.expect("serve mock");
     });
     (format!("http://{addr}/v1"), mock)
+}
+
+/// Levanta un mock de backend dinámico que sirve `GET /v1/models` normalmente
+/// pero en `POST /v1/chat/completions` **cierra la conexión TCP sin responder**,
+/// provocando un error de transporte (`SendError::Transport`) en reqwest.
+///
+/// Esto simula un servidor que acepta la conexión pero la cierra abruptamente
+/// antes de enviar cualquier respuesta HTTP. Usa un listener TCP crudo para
+/// tener control total sobre el cierre de la conexión.
+async fn spawn_dynamic_backend_with_transport_error(
+    catalog: Value,
+) -> (String, Arc<DynamicBackendMock>) {
+    let mock = Arc::new(DynamicBackendMock::new(catalog));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+
+    // Clonamos el mock para el task spawned, el original se devuelve.
+    let mock_for_task = Arc::clone(&mock);
+
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((mut stream, _)) => {
+                    let mock = Arc::clone(&mock_for_task);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 4096];
+                        let n = match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let request = String::from_utf8_lossy(&buf[..n]);
+
+                        // Parseamos la primera línea.
+                        let first_line = request.lines().next().unwrap_or("");
+                        let is_models = first_line.starts_with("GET /v1/models");
+                        let is_chat = first_line.starts_with("POST /v1/chat/completions");
+
+                        if is_models {
+                            // Respondemos 200 con el catálogo.
+                            let catalog_json =
+                                serde_json::to_vec(&mock.catalog).expect("catalog json");
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                catalog_json.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = stream.write_all(&catalog_json).await;
+                            let _ = stream.shutdown().await;
+                        } else if is_chat {
+                            // Extraemos el modelo del body para contar.
+                            if let Some(body_start) = request.find("\r\n\r\n") {
+                                let body = &request[body_start + 4..];
+                                if let Ok(value) = serde_json::from_str::<Value>(body.trim())
+                                    && let Some(model) = value.get("model").and_then(Value::as_str)
+                                {
+                                    *mock
+                                        .counts
+                                        .lock()
+                                        .expect("lock counts")
+                                        .entry(model.to_owned())
+                                        .or_insert(0) += 1;
+                                }
+                            }
+                            // Cerramos SIN respuesta → transport error.
+                            let _ = stream.shutdown().await;
+                        } else {
+                            // 404 para lo demás.
+                            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    });
+
+    (format!("http://{addr}/v1"), mock)
+}
+
+/// Mock estático que cuelga (FirstByteTimeout) y cuenta peticiones.
+async fn spawn_counting_hang_backend() -> (String, Arc<AtomicUsize>) {
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    async fn hang_handler(State(counter): State<Arc<AtomicUsize>>) -> Response {
+        counter.fetch_add(1, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+
+    let app = Router::new()
+        .route("/v1/chat/completions", post(hang_handler))
+        .with_state(Arc::clone(&counter));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve mock");
+    });
+    (format!("http://{addr}/v1"), counter)
 }
 
 /// Catálogo con un modelo free elegible (con tool-calling, pricing 0).
@@ -888,6 +995,26 @@ async fn dead_backend_port_is_not_reusable() {
     );
 }
 
+/// Variable de entorno con la API key de prueba para los tests de failover.
+const FAILOVER_TEST_KEY: &str = "FAILOVER_TEST_KEY";
+
+/// Fija la API key de prueba una sola vez por proceso.
+///
+/// `std::env::set_var` no es seguro frente a lecturas concurrentes de entorno y
+/// el resto de tests del binario corre en paralelo, así que la escritura se hace
+/// aquí una única vez, antes de construir el primer `AppState`.
+fn ensure_failover_test_api_key() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        // SAFETY: la escritura es única por proceso y precede a cualquier
+        // lector del binario: todo test pasa antes por `ensure_failover_test_api_key()`,
+        // así que ningún `getenv` concurrente (`resolve_api_key`) puede
+        // solaparse con este `set_var`. La unicidad del `OnceLock` es
+        // necesaria, pero la soundness la da ese orden de acceso.
+        unsafe { std::env::set_var(FAILOVER_TEST_KEY, "fake-key") };
+    });
+}
+
 /// Scenario (bug #87): backend dinámico con `FirstByteTimeout` → el modelo
 /// debe entrar en blacklist transitoria y no reintentarse en la siguiente petición.
 ///
@@ -919,7 +1046,7 @@ route:
       - kind: openrouter_free
         profile: code
         base_url: "{dyn_base}"
-        api_key_env: "FAKE_KEY"
+        api_key_env: "{FAILOVER_TEST_KEY}"
         timeout_ms: 300
         discovery:
           refresh_interval_ms: 300000
@@ -929,10 +1056,8 @@ route:
 "#
     );
 
-    // Fija la API key falsa para el backend dinámico.
-    unsafe {
-        std::env::set_var("FAKE_KEY", "fake-key");
-    }
+    // Fija la API key falsa para el backend dinámico (patrón OnceLock seguro).
+    ensure_failover_test_api_key();
 
     let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
     let state = AppState::new(config).expect("construir AppState");
@@ -991,6 +1116,224 @@ route:
         dyn_mock.count("free/hang-model:free"),
         1,
         "BUG #87: el modelo en blacklist no debe reintentarse; contador debe ser 1, no 2"
+    );
+    // Fallback recibe la 2ª petición (total 2).
+    assert_eq!(
+        fallback_counter.load(Ordering::SeqCst),
+        2,
+        "el fallback debe recibir la 2ª petición"
+    );
+}
+
+/// Scenario: error de transporte (conexión cerrada sin respuesta) marca el
+/// modelo dinámico en la blacklist transitoria.
+///
+/// - Backend dinámico `openrouter_free` con `discovery.blacklist_cooldown_ms`
+///   y un modelo cuyo chat cierra la conexión TCP sin responder (error de transporte).
+/// - Fallback estático que responde 200 OK.
+/// - 1ª petición: dinámico produce error de transporte → failover al fallback.
+/// - 2ª petición: modelo ya en blacklist → solo fallback (dinámico NO contactado).
+///
+/// Esto cubre el caso `SendError::Transport` del spec: cuando el servidor cierra
+/// la conexión sin responder (o conexión rechazada), reqwest devuelve un error
+/// de transporte y el gateway debe marcar el modelo dinámico.
+#[tokio::test]
+async fn dynamic_backend_transport_error_blacklists_model() {
+    // Mock dinámico que sirve catálogo en GET /v1/models pero cierra el socket
+    // en POST /v1/chat/completions sin escribir respuesta (transport error).
+    let catalog = dynamic_hang_catalog();
+    let (dyn_base, dyn_mock) = spawn_dynamic_backend_with_transport_error(catalog).await;
+
+    // Fallback estático que responde 200 OK y cuenta peticiones.
+    let (fallback_base, fallback_counter) = spawn_counting_backend().await;
+
+    // Config YAML: ruta con dinámico (timeout corto) + fallback estático.
+    let yaml = format!(
+        r#"
+route:
+  - name: transport-route
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{dyn_base}"
+        api_key_env: "{FAILOVER_TEST_KEY}"
+        timeout_ms: 300
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+      - base_url: "{fallback_base}"
+        model: "fallback/model"
+"#
+    );
+
+    ensure_failover_test_api_key();
+
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let state = AppState::new(config).expect("construir AppState");
+    let app = router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve gateway");
+    });
+    let gateway = format!("http://{addr}");
+
+    // 1ª petición: dinámico cierra conexión → error de transporte → failover al fallback.
+    let response1 = post_chat(
+        &gateway,
+        json!({"model": "transport-route", "messages": []}),
+    )
+    .await;
+    assert_eq!(
+        response1.status(),
+        reqwest::StatusCode::OK,
+        "1ª petición debe atenderse por fallback"
+    );
+    assert_eq!(
+        backend_header(&response1),
+        format!("{fallback_base}#fallback/model"),
+        "1ª petición debe ser servida por el fallback"
+    );
+    // El dinámico debe haber sido contactado exactamente 1 vez.
+    assert_eq!(
+        dyn_mock.count("free/hang-model:free"),
+        1,
+        "el dinámico debe recibir exactamente 1 intento en la 1ª petición"
+    );
+    // Fallback recibe 1 petición.
+    assert_eq!(
+        fallback_counter.load(Ordering::SeqCst),
+        1,
+        "el fallback debe recibir 1 petición en la 1ª ronda"
+    );
+
+    // 2ª petición: el modelo del dinámico ya debe estar en blacklist transitoria
+    // (cooldown 60s >> tiempo entre peticiones), así que NO debe generar candidatos.
+    let response2 = post_chat(
+        &gateway,
+        json!({"model": "transport-route", "messages": []}),
+    )
+    .await;
+    assert_eq!(
+        response2.status(),
+        reqwest::StatusCode::OK,
+        "2ª petición debe atenderse"
+    );
+    assert_eq!(
+        backend_header(&response2),
+        format!("{fallback_base}#fallback/model"),
+        "2ª petición debe ser servida por el fallback (dinámico en blacklist)"
+    );
+    // CLAVE: el contador del chat del dinámico DEBE seguir en 1.
+    assert_eq!(
+        dyn_mock.count("free/hang-model:free"),
+        1,
+        "el modelo en blacklist no debe reintentarse; contador debe ser 1, no 2"
+    );
+    // Fallback recibe la 2ª petición (total 2).
+    assert_eq!(
+        fallback_counter.load(Ordering::SeqCst),
+        2,
+        "el fallback debe recibir la 2ª petición"
+    );
+}
+
+/// Scenario: un backend estático NO se marca en la blacklist transitoria ante
+/// fallos de transporte o timeout de primer byte.
+///
+/// - Primario estático que cuelga (FirstByteTimeout).
+/// - Fallback estático que responde 200 OK.
+/// - 1ª petición: primario cuelga → timeout → failover al fallback.
+/// - 2ª petición: el primario estático NO está en blacklist → se vuelve a contactar.
+///
+/// Los backends estáticos no tienen `dynamic_cooldown`, así que sus fallos no
+/// provocan marca en la blacklist transitoria. El contador del primario debe
+/// ser 2 tras dos peticiones.
+#[tokio::test]
+async fn static_backend_failure_does_not_blacklist() {
+    // Primario estático que cuelga (FirstByteTimeout) y cuenta peticiones.
+    let (primary_base, primary_counter) = spawn_counting_hang_backend().await;
+    // Fallback estático que responde 200 OK y cuenta peticiones.
+    let (fallback_base, fallback_counter) = spawn_counting_backend().await;
+
+    let yaml = format!(
+        r#"
+route:
+  - name: static-hang-route
+    backend:
+      - base_url: "{primary_base}"
+        model: "static/primary"
+        timeout_ms: 300
+      - base_url: "{fallback_base}"
+        model: "fallback/model"
+"#
+    );
+
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let state = AppState::new(config).expect("construir AppState");
+    let app = router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve gateway");
+    });
+    let gateway = format!("http://{addr}");
+
+    // 1ª petición: primario cuelga → timeout (300 ms) → failover al fallback.
+    let response1 = post_chat(
+        &gateway,
+        json!({"model": "static-hang-route", "messages": []}),
+    )
+    .await;
+    assert_eq!(
+        response1.status(),
+        reqwest::StatusCode::OK,
+        "1ª petición debe atenderse por fallback"
+    );
+    assert_eq!(
+        backend_header(&response1),
+        format!("{fallback_base}#fallback/model"),
+        "1ª petición debe ser servida por el fallback"
+    );
+    assert_eq!(
+        primary_counter.load(Ordering::SeqCst),
+        1,
+        "el primario debe recibir 1 intento en la 1ª petición"
+    );
+    assert_eq!(
+        fallback_counter.load(Ordering::SeqCst),
+        1,
+        "el fallback debe recibir 1 petición en la 1ª ronda"
+    );
+
+    // 2ª petición: el primario estático NO debe estar en blacklist (no tiene
+    // dynamic_cooldown), así que se vuelve a contactar.
+    let response2 = post_chat(
+        &gateway,
+        json!({"model": "static-hang-route", "messages": []}),
+    )
+    .await;
+    assert_eq!(
+        response2.status(),
+        reqwest::StatusCode::OK,
+        "2ª petición debe atenderse"
+    );
+    assert_eq!(
+        backend_header(&response2),
+        format!("{fallback_base}#fallback/model"),
+        "2ª petición debe ser servida por el fallback (primario vuelve a fallar)"
+    );
+    // CLAVE: el contador del primario DEBE ser 2 (se vuelve a contactar).
+    assert_eq!(
+        primary_counter.load(Ordering::SeqCst),
+        2,
+        "un backend estático no se blacklistea; contador debe ser 2, no 1"
     );
     // Fallback recibe la 2ª petición (total 2).
     assert_eq!(
