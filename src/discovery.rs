@@ -78,46 +78,52 @@ pub struct ModelEntry {
 }
 
 /// Identidad canónica de una entrada del catálogo: `canonical_slug` si está
-/// presente y no vacío; si no, el propio `id`.
+/// presente y no vacío; si no, el propio `id`. El slug se recorta para que un
+/// valor de solo espacios se trate como ausente y la identidad sea consistente.
 fn canonical_identity(entry: &ModelEntry) -> &str {
-    match entry.canonical_slug.as_deref() {
-        Some(slug) if !slug.trim().is_empty() => slug,
+    match entry.canonical_slug.as_deref().map(str::trim) {
+        Some(slug) if !slug.is_empty() => slug,
         _ => &entry.id,
     }
 }
 
+/// `true` si la entrada es la forma canónica de la identidad (su
+/// `id` coincide con la identidad).
+fn is_canonical(entry: &ModelEntry, identity: &str) -> bool {
+    entry.id == identity
+}
+
 /// Deduplica modelos por identidad canónica conservando un representante
-/// estable: se prefiere la entrada cuyo `id == canonical_slug`; en su
-/// defecto, la primera por orden de catálogo. Mantiene el orden de primera
+/// estable. La preferencia por orden es: (a) el id pegajoso (`sticky`) si
+/// pertenece al grupo; (b) la forma canónica (`id == canonical_slug`);
+/// (c) la primera por orden de catálogo. Mantiene el orden de primera
 /// aparición de la identidad.
-fn dedup_by_canonical(entries: &[ModelEntry]) -> Vec<ModelEntry> {
-    let mut first_index: HashMap<String, usize> = HashMap::new();
+///
+/// El llamador debe pasar solo entradas ya elegibles: deduplicar antes de
+/// clasificar podría descartar la única entrada que clasifica.
+fn dedup_by_canonical(entries: &[ModelEntry], sticky: Option<&str>) -> Vec<ModelEntry> {
+    let rank = |entry: &ModelEntry, identity: &str| {
+        (
+            sticky.is_some_and(|sticky| sticky == entry.id.as_str()),
+            is_canonical(entry, identity),
+        )
+    };
+
     let mut order: Vec<String> = Vec::new();
     let mut chosen: HashMap<String, ModelEntry> = HashMap::new();
 
     for entry in entries {
         let identity = canonical_identity(entry).to_owned();
-        if !first_index.contains_key(&identity) {
-            first_index.insert(identity.clone(), order.len());
-            order.push(identity.clone());
-            chosen.insert(identity.clone(), entry.clone());
-            continue;
-        }
-
-        // Preferimos la entrada cuyo id coincide con la identidad canónica.
-        let replace = {
-            let current = chosen.get(&identity);
-            match current {
-                Some(current) => {
-                    let current_is_canonical = current.id == identity;
-                    let candidate_is_canonical = entry.id == identity;
-                    !current_is_canonical && candidate_is_canonical
-                }
-                None => true,
+        match chosen.get(&identity) {
+            None => {
+                order.push(identity.clone());
+                chosen.insert(identity, entry.clone());
             }
-        };
-        if replace {
-            chosen.insert(identity, entry.clone());
+            Some(current) => {
+                if rank(entry, &identity) > rank(current, &identity) {
+                    chosen.insert(identity, entry.clone());
+                }
+            }
         }
     }
 
@@ -1777,8 +1783,17 @@ impl Registry {
         catalog: &[ModelEntry],
         request_tokens: Option<u64>,
     ) -> Vec<String> {
+        // La selección pegajosa se lee antes del dedup para conservar su alias
+        // como representante (evita cambios de modelo sin motivo). El dedup va
+        // DESPUÉS de la elegibilidad: nunca sobre el catálogo completo.
+        let sticky = self
+            .free_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .cloned();
         let eligible = free_eligible_models(catalog, entry, request_tokens, &self.metrics);
-        let eligible = dedup_by_canonical(&eligible);
+        let eligible = dedup_by_canonical(&eligible, sticky.as_deref());
         let ordered = classify(&eligible, entry.classify_context());
         self.metrics
             .record_discovery_profile(&entry.base_url, entry.profile, ordered.len());
@@ -1837,19 +1852,38 @@ impl Registry {
     ) -> Vec<String> {
         self.warn_unmatched_allow(entry, catalog);
 
-        let catalog = dedup_by_canonical(catalog);
-        let context = PaidContext::new(Some(entry.criteria.min_context), &entry.allow);
-        let mut candidates = self
-            .blacklist
-            .retain_eligible(&classify_paid(&catalog, context));
-        // Criterios globales que la clasificación de pago no cubre (inestables
-        // con `exclude_unstable`, contexto de la petición estimada). Cada
-        // exclusión se contabiliza con su motivo (change
-        // `add-dynamic-free-gate`).
+        // El sticky se lee antes del dedup para conservar su alias como
+        // representante. El dedup va DESPUÉS de la elegibilidad (solo entre
+        // candidatos que classify_paid ya aceptó): nunca sobre el catálogo
+        // completo, o podría descartarse la única entrada elegible del grupo.
+        let sticky_model = self
+            .paid_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .map(|selection| selection.model.clone());
+        // by_id se construye sobre el catálogo COMPLETO (no dedup) para que
+        // cualquier id (incluido un sticky alias colapsado) resuelva y los
+        // eventos de selección no se etiqueten `removed` por el dedup.
         let by_id: HashMap<&str, &ModelEntry> = catalog
             .iter()
             .map(|model| (model.id.as_str(), model))
             .collect();
+        let context = PaidContext::new(Some(entry.criteria.min_context), &entry.allow);
+        let eligible_entries: Vec<ModelEntry> = classify_paid(catalog, context)
+            .into_iter()
+            .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
+            .collect();
+        let eligible_ids: Vec<String> =
+            dedup_by_canonical(&eligible_entries, sticky_model.as_deref())
+                .into_iter()
+                .map(|model| model.id)
+                .collect();
+        let mut candidates = self.blacklist.retain_eligible(&eligible_ids);
+        // Criterios globales que la clasificación de pago no cubre (inestables
+        // con `exclude_unstable`, contexto de la petición estimada). Cada
+        // exclusión se contabiliza con su motivo (change
+        // `add-dynamic-free-gate`).
         candidates.retain(|id| {
             let Some(model) = by_id.get(id.as_str()) else {
                 return false;
@@ -1879,7 +1913,7 @@ impl Registry {
 
         let mut selections = self.write_selections();
         let sticky = selections.get(&(route, backend)).cloned();
-        let cheapest_blend = blend_of(&catalog, &cheapest);
+        let cheapest_blend = blend_of(catalog, &cheapest);
 
         let chosen = match &sticky {
             Some(selection) if selection.model != cheapest => {
@@ -1902,7 +1936,7 @@ impl Registry {
             Some(selection) if selection.model == chosen => selection.chosen_at,
             _ => Instant::now(),
         };
-        let observed = blend_of(&catalog, &chosen);
+        let observed = blend_of(catalog, &chosen);
         selections.insert(
             (route, backend),
             PaidSelection {
@@ -1921,7 +1955,7 @@ impl Registry {
             &entry.base_url,
             sticky.as_ref().map(|selection| selection.model.as_str()),
             &chosen,
-            &catalog,
+            catalog,
             &candidates,
             now_ms(),
         ) {
@@ -2018,20 +2052,19 @@ impl Registry {
             let Some(catalog) = cache.ensure().await else {
                 continue;
             };
+            // Dedup por identidad canónica DESPUÉS de la elegibilidad (mismo
+            // criterio que expand_free); sin sticky aquí porque /v1/models no
+            // expone selección por ruta.
             let eligible = free_eligible_models(&catalog, entry, None, &self.metrics);
-            let eligible = dedup_by_canonical(&eligible);
-            let by_identity: HashMap<&str, &str> = eligible
-                .iter()
-                .map(|model| (model.id.as_str(), canonical_identity(model)))
-                .collect();
+            let eligible = dedup_by_canonical(&eligible, None);
             for id in classify(&eligible, entry.classify_context()) {
-                let identity = by_identity
-                    .get(id.as_str())
-                    .copied()
+                let identity = eligible
+                    .iter()
+                    .find(|model| model.id == id)
+                    .map(canonical_identity)
                     .unwrap_or(id.as_str())
                     .to_owned();
-                if !seen.contains(&identity) {
-                    seen.insert(identity);
+                if seen.insert(identity) {
                     ids.push(id);
                 }
             }
@@ -2475,6 +2508,95 @@ route:
             before + 1,
             "sin refresco en vuelo debe lanzarse uno"
         );
+    }
+
+    fn entry_with_slug(
+        id: &str,
+        slug: Option<&str>,
+        prompt: Value,
+        completion: Value,
+    ) -> ModelEntry {
+        ModelEntry {
+            canonical_slug: slug.map(str::to_owned),
+            ..entry(id, &["tools", "tool_choice"], prompt, completion)
+        }
+    }
+
+    #[test]
+    fn canonical_identity_uses_slug_when_present() {
+        let model = entry_with_slug("alias", Some("acme/canonical"), json!("0"), json!("0"));
+        assert_eq!(canonical_identity(&model), "acme/canonical");
+    }
+
+    #[test]
+    fn canonical_identity_falls_back_to_id_when_slug_missing_or_blank() {
+        let none = entry_with_slug("acme/id", None, json!("0"), json!("0"));
+        let empty = entry_with_slug("acme/id", Some(""), json!("0"), json!("0"));
+        let spaces = entry_with_slug("acme/id", Some("   "), json!("0"), json!("0"));
+        assert_eq!(canonical_identity(&none), "acme/id");
+        assert_eq!(canonical_identity(&empty), "acme/id");
+        assert_eq!(canonical_identity(&spaces), "acme/id");
+    }
+
+    #[test]
+    fn canonical_identity_trims_slug() {
+        let model = entry_with_slug("alias", Some("  acme/canonical  "), json!("0"), json!("0"));
+        assert_eq!(canonical_identity(&model), "acme/canonical");
+    }
+
+    #[test]
+    fn dedup_by_canonical_prefers_canonical_entry_even_when_it_arrives_later() {
+        let alias = entry_with_slug(
+            "acme/flash-latest",
+            Some("acme/flash"),
+            json!("0"),
+            json!("0"),
+        );
+        let canonical = entry_with_slug("acme/flash", Some("acme/flash"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[alias, canonical], None);
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme/flash"]);
+    }
+
+    #[test]
+    fn dedup_by_canonical_keeps_first_when_only_aliases_exist() {
+        let first = entry_with_slug(
+            "acme/flash-latest",
+            Some("acme/flash"),
+            json!("0"),
+            json!("0"),
+        );
+        let second = entry_with_slug("acme/flash-v2", Some("acme/flash"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[first, second], None);
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme/flash-latest"]);
+    }
+
+    #[test]
+    fn dedup_by_canonical_prefers_sticky_alias_over_canonical() {
+        let alias = entry_with_slug(
+            "acme/flash-latest",
+            Some("acme/flash"),
+            json!("0"),
+            json!("0"),
+        );
+        let canonical = entry_with_slug("acme/flash", Some("acme/flash"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[alias.clone(), canonical], Some("acme/flash-latest"));
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["acme/flash-latest"],
+            "sticky alias debe conservarse"
+        );
+    }
+
+    #[test]
+    fn dedup_by_canonical_does_not_keep_sticky_outside_group() {
+        let a = entry_with_slug("acme/a", Some("acme/a"), json!("0"), json!("0"));
+        let b = entry_with_slug("acme/b", Some("acme/b"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[a, b], Some("acme/other"));
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme/a", "acme/b"]);
     }
 
     /// N3: `eligible_model_ids` deduplica modelos solapados entre perfiles y

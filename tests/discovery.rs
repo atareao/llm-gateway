@@ -516,7 +516,8 @@ async fn failed_refresh_increments_failure_counter() {
 
 /// RED (issue #94): dos alias de OpenRouter que comparten `canonical_slug` deben
 /// colapsar a UN solo candidato (la identidad canónica), no ocupar dos posiciones
-/// del failover. Hoy la dedup es solo por id exacto, así que este test FALLA.
+/// del failover. El patrón `allow` captura AMBOS alias para que el escenario
+/// realmente ejercite el dedup (no la exclusión por allow).
 #[tokio::test]
 async fn aliases_with_same_canonical_slug_collapse_to_one_candidate() {
     let body = json!({
@@ -552,7 +553,7 @@ route:
         discovery:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: 60000
-          allow: ["z-ai/glm-5.*-flash"]
+          allow: ["z-ai/glm*flash*"]
 "#
     );
     let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
@@ -648,4 +649,263 @@ async fn entry_without_canonical_slug_uses_id_as_identity() {
         vec!["acme/solo:free".to_owned()],
         "sin canonical_slug la identidad debe ser el id; candidatos: {candidates:?}"
     );
+}
+
+/// El tier de pago también deduplica alias por `canonical_slug` (solo entre
+/// elegibles) y conserva el representante canónico.
+#[tokio::test]
+async fn paid_aliases_with_same_canonical_slug_collapse_to_one_candidate() {
+    let body = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"}
+            },
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM 5.3 Flash",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"}
+            }
+        ]
+    });
+    let base = spawn_models_server(body).await;
+    let yaml = format!(
+        r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_paid
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+          allow: ["z-ai/glm*flash*"]
+"#
+    );
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache
+        .refresh()
+        .await
+        .expect("el catálogo mock debe cargarse");
+
+    let candidates = registry.expand(0, 0, None).await;
+
+    assert_eq!(
+        candidates,
+        vec!["z-ai/glm-5.3-flash".to_owned()],
+        "dos alias pagables con el mismo canonical_slug deben colapsar a un candidato; candidatos: {candidates:?}"
+    );
+}
+
+/// `/v1/models` (`eligible_model_ids`) deduplica por identidad canónica, no
+/// solo por id exacto.
+#[tokio::test]
+async fn eligible_model_ids_dedups_by_canonical_slug() {
+    let body = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            },
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM 5.3 Flash",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }
+        ]
+    });
+    let base = spawn_models_server(body).await;
+    let yaml = format!(
+        r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+          allow: ["z-ai/glm*flash*"]
+"#
+    );
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache
+        .refresh()
+        .await
+        .expect("el catálogo mock debe cargarse");
+
+    let ids = registry.eligible_model_ids().await;
+
+    assert_eq!(
+        ids,
+        vec!["z-ai/glm-5.3-flash".to_owned()],
+        "eligible_model_ids debe deduplicar por canonical_slug; ids: {ids:?}"
+    );
+}
+
+/// El sticky (alias previamente elegido) se conserva como representante aunque
+/// llegue después la forma canónica: no debe cambiar de modelo sin motivo.
+#[tokio::test]
+async fn free_sticky_alias_remains_stable_when_canonical_arrives() {
+    let first = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }
+        ]
+    });
+    let second = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            },
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM 5.3 Flash",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }
+        ]
+    });
+    let base = spawn_sequence_server(vec![Some(first), Some(second)]).await;
+    let yaml = format!(
+        r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+          allow: ["z-ai/glm*flash*"]
+"#
+    );
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache.refresh().await.expect("primer catálogo");
+
+    let first_pick = registry.expand(0, 0, None).await;
+    assert_eq!(first_pick, vec!["z-ai/glm-flash-latest".to_owned()]);
+
+    cache
+        .refresh()
+        .await
+        .expect("segundo catálogo con ambos alias");
+    let second_pick = registry.expand(0, 0, None).await;
+    assert_eq!(
+        second_pick.first().map(String::as_str),
+        Some("z-ai/glm-flash-latest"),
+        "el sticky alias no debe cambiar sin motivo; candidatos: {second_pick:?}"
+    );
+    assert_eq!(second_pick.len(), 1, "debe colapsar a una sola identidad");
+}
+
+/// El sticky pagado (alias) también se conserva cuando llega la forma canónica.
+#[tokio::test]
+async fn paid_sticky_alias_remains_stable_when_canonical_arrives() {
+    let first = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"}
+            }
+        ]
+    });
+    let second = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"}
+            },
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM 5.3 Flash",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"}
+            }
+        ]
+    });
+    let base = spawn_sequence_server(vec![Some(first), Some(second)]).await;
+    let yaml = format!(
+        r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_paid
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+          allow: ["z-ai/glm*flash*"]
+"#
+    );
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache.refresh().await.expect("primer catálogo");
+
+    let first_pick = registry.expand(0, 0, None).await;
+    assert_eq!(first_pick, vec!["z-ai/glm-flash-latest".to_owned()]);
+
+    cache
+        .refresh()
+        .await
+        .expect("segundo catálogo con ambos alias");
+    let second_pick = registry.expand(0, 0, None).await;
+    assert_eq!(
+        second_pick.first().map(String::as_str),
+        Some("z-ai/glm-flash-latest"),
+        "el sticky pagado no debe cambiar sin motivo; candidatos: {second_pick:?}"
+    );
+    assert_eq!(second_pick.len(), 1, "debe colapsar a una sola identidad");
 }
