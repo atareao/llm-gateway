@@ -27,6 +27,21 @@ use llm_gateway_rs::persistent_blacklist::{BLACKLIST_FILE, Entry};
 use llm_gateway_rs::proxy::{AppState, router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Serializador global para tests que usan el gauge `llm_gateway_persistent_blacklist`.
+/// El gauge es una serie Prometheus global al proceso (sin etiquetas); `Metrics::new`
+/// lo pre-registra a 0 en cada arranque de gateway. Bajo paralelismo, los arranques
+/// concurrentes reescriben el gauge y causan flakiness (issue #89).
+/// Tomamos este lock **una sola vez** al inicio de cada test que levanta gateway.
+static GAUGE_SERIAL: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    GAUGE_SERIAL
+        .get_or_init(|| AsyncMutex::new(()))
+        .lock()
+        .await
+}
 
 /// Variable de entorno con la API key de OpenRouter para estos tests.
 const OR_KEY_ENV: &str = "FREE_GATE_OR_TEST_KEY";
@@ -398,6 +413,7 @@ fn static_paid_backend() -> String {
 /// selecciona aunque sea el único candidato del catálogo.
 #[tokio::test]
 async fn default_min_context_excludes_small_free_models() {
+    let _guard = serial().await;
     let ci_catalog = ci_free_catalog("small-free", 8_192);
     let (ci_base, ci_mock) = spawn_ci(ci_catalog).await;
     let yaml = format!(
@@ -423,6 +439,7 @@ async fn default_min_context_excludes_small_free_models() {
 /// un free de 200000 queda fuera.
 #[tokio::test]
 async fn configured_min_context_excludes_models_below_it() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/aa:free", 200_000, &[])).await;
     let yaml = format!(
         "free_gate:\n  eligibility:\n    min_context: 1000000\nroute:\n  - name: free-gate\n    backend:\n{}",
@@ -447,6 +464,7 @@ async fn configured_min_context_excludes_models_below_it() {
 /// `dyn/tinsel-alpha:free` se excluye.
 #[tokio::test]
 async fn exclude_unstable_drops_alpha_models() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/tinsel-alpha:free", 200_000, &[])).await;
     let yaml = format!(
         "free_gate:\n  eligibility:\n    exclude_unstable: true\nroute:\n  - name: free-gate\n    backend:\n{}",
@@ -471,6 +489,7 @@ async fn exclude_unstable_drops_alpha_models() {
 /// elegible (guarda de regresión del default).
 #[tokio::test]
 async fn unstable_ids_stay_eligible_by_default() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/tinsel-alpha:free", 200_000, &[])).await;
     let yaml = format!(
         "route:\n  - name: free-gate\n    backend:\n{}",
@@ -493,6 +512,7 @@ async fn unstable_ids_stay_eligible_by_default() {
 /// supere el `min_context` configurado (1000).
 #[tokio::test]
 async fn request_estimate_excludes_undersized_models() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/small:free", 100_000, &[])).await;
     let yaml = format!(
         "free_gate:\n  eligibility:\n    min_context: 1000\nroute:\n  - name: free-gate\n    backend:\n{}",
@@ -526,6 +546,7 @@ async fn request_estimate_excludes_undersized_models() {
 /// declara `implicit_caching` se prefiere aunque su id ordene después.
 #[tokio::test]
 async fn implicit_caching_wins_among_equal_free_models() {
+    let _guard = serial().await;
     let (or_base, _or_mock) = spawn_or(or_free_caching_catalog()).await;
     let yaml = format!(
         "route:\n  - name: free-gate\n    backend:\n{}",
@@ -552,6 +573,7 @@ async fn implicit_caching_wins_among_equal_free_models() {
 /// CI vaya primero en la config de la ruta.
 #[tokio::test]
 async fn free_priority_consumes_openrouter_before_ci() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/aa:free", 200_000, &[])).await;
     let (ci_base, ci_mock) = spawn_ci(ci_free_catalog("beam-contributor", 128_000)).await;
     // CI primero en la ruta (canónico propio), OR free detrás.
@@ -587,6 +609,7 @@ async fn free_priority_consumes_openrouter_before_ci() {
 /// comparten grupo canónico; `free_priority` decide cuál se consume.
 #[tokio::test]
 async fn free_priority_decides_within_same_canonical_group() {
+    let _guard = serial().await;
     let (or_base, or_mock) =
         spawn_or(or_free_catalog("deepseek/deepseek-v3.1:free", 200_000, &[])).await;
     let (ci_base, ci_mock) = spawn_ci(ci_free_catalog("deepseek-v3.1", 128_000)).await;
@@ -622,6 +645,7 @@ async fn free_priority_decides_within_same_canonical_group() {
 /// sirve el free de OR.
 #[tokio::test]
 async fn free_priority_ignores_provider_without_backend() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/aa:free", 200_000, &[])).await;
     let yaml = format!(
         "free_gate:\n  free_priority:\n    - \"cheaperinference\"\n    - \"openrouter\"\nroute:\n  - name: free-gate\n    backend:\n{}",
@@ -652,6 +676,7 @@ async fn free_priority_ignores_provider_without_backend() {
 /// intenta.
 #[tokio::test]
 async fn exhausted_openrouter_free_jumps_to_ci_free() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/aa:free", 200_000, &[])).await;
     let (ci_base, ci_mock) = spawn_ci(ci_free_catalog("beam-contributor", 128_000)).await;
     // OR free primero, pago estático de reserva y CI free al final: el salto
@@ -693,6 +718,7 @@ async fn exhausted_openrouter_free_jumps_to_ci_free() {
 /// peticiones sucesivas sin gate (su mock ni siquiera expone `/v1/key`).
 #[tokio::test]
 async fn ci_free_without_quota_endpoint_never_gates() {
+    let _guard = serial().await;
     let (ci_base, ci_mock) = spawn_ci(ci_free_catalog("beam-contributor", 128_000)).await;
     let yaml = format!(
         "route:\n  - name: free-gate\n    backend:\n{}",
@@ -720,6 +746,7 @@ async fn ci_free_without_quota_endpoint_never_gates() {
 /// del comportamiento actual).
 #[tokio::test]
 async fn paid_serves_after_all_free_exhausted() {
+    let _guard = serial().await;
     let (or_base, or_mock) = spawn_or(or_free_catalog("dyn/aa:free", 200_000, &[])).await;
     let yaml = format!(
         "route:\n  - name: free-gate\n    backend:\n{}{}",
@@ -815,6 +842,7 @@ async fn wait_metric_min(gateway: &str, name: &str, contains: &str, min: u64) ->
 /// el honesto atiende.
 #[tokio::test]
 async fn no_tool_call_marks_persistent_blacklist_and_stops_retries() {
+    let _guard = serial().await;
     let temp = tempfile::TempDir::new().expect("tempdir");
     let blacklist = temp.path().join(BLACKLIST_FILE);
     let (or_base, or_mock) = spawn_or(or_free_liar_catalog()).await;
@@ -892,6 +920,7 @@ fn or_free_text_only_catalog() -> Value {
 /// la capacidad y falló en runtime: sin declaración no hay promesa rota.
 #[tokio::test]
 async fn undeclared_tool_use_is_not_persistently_blacklisted() {
+    let _guard = serial().await;
     let temp = tempfile::TempDir::new().expect("tempdir");
     let blacklist = temp.path().join(BLACKLIST_FILE);
     let (or_base, or_mock) = spawn_or(or_free_text_only_catalog()).await;
@@ -932,6 +961,7 @@ async fn undeclared_tool_use_is_not_persistently_blacklisted() {
 /// sin consultarlo.
 #[tokio::test]
 async fn persistent_blacklist_survives_restart() {
+    let _guard = serial().await;
     let temp = tempfile::TempDir::new().expect("tempdir");
     let blacklist = temp.path().join(BLACKLIST_FILE);
     let (or_base, or_mock) = spawn_or(or_free_liar_catalog()).await;
@@ -974,6 +1004,7 @@ async fn persistent_blacklist_survives_restart() {
 /// modelo de CI desde el arranque, sin consultarlo, y contabiliza la exclusión.
 #[tokio::test]
 async fn preseeded_blacklist_excludes_ci_model() {
+    let _guard = serial().await;
     let temp = tempfile::TempDir::new().expect("tempdir");
     let blacklist = temp.path().join(BLACKLIST_FILE);
     let seeded = vec![Entry {
