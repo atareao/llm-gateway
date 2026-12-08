@@ -811,13 +811,27 @@ async fn expand_cheaperinference(
     // La cadena de filtros contabiliza cada exclusión con su motivo (change
     // `add-dynamic-free-gate`): tool-use exigido por la propia petición
     // (`request_tool_use`, distinto del `capabilities` de la config),
-    // criterios de elegibilidad y precio desconocido.
+    // criterios de elegibilidad, precio desconocido y exclusión por configuración
+    // (`discovery.overrides.exclude`).
+    let exclude_opt = backend
+        .discovery
+        .as_ref()
+        .and_then(|d| d.overrides.as_ref())
+        .map(|o| o.exclude.as_slice());
     let mut ids: Vec<String> = Vec::with_capacity(models.len());
     for model in models.iter() {
         if requires_tool_call && !model.tool_use {
             state
                 .metrics
                 .record_candidate_exclusion(crate::free_gate::reasons::REQUEST_TOOL_USE, 1);
+            continue;
+        }
+        // Exclusión por configuración (change `add-cheaperinference-model-exclusions`):
+        // coincidencia exacta del id en `discovery.overrides.exclude`.
+        if crate::free_gate::excluded_by_config(&model.id, exclude_opt) {
+            state
+                .metrics
+                .record_candidate_exclusion(crate::free_gate::reasons::CONFIG_EXCLUDE, 1);
             continue;
         }
         let features = crate::free_gate::CandidateFeatures::from_ci(model);

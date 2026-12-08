@@ -119,6 +119,16 @@ pub mod reasons {
     pub const REQUEST_TOOL_USE: &str = "request_tool_use";
     /// Modelo en la blacklist persistente.
     pub const PERSISTENT_BLACKLIST: &str = "persistent_blacklist";
+    /// Modelo excluido por configuración (`discovery.overrides.exclude`).
+    pub const CONFIG_EXCLUDE: &str = "config_exclude";
+}
+
+/// Devuelve `true` si `id` está en la lista de exclusión por configuración.
+///
+/// Coincidencia **exacta** (no patrón). Lista vacía o `None` ⇒ `false`.
+#[must_use]
+pub fn excluded_by_config(id: &str, exclude: Option<&[String]>) -> bool {
+    exclude.is_some_and(|list| list.iter().any(|excluded| excluded == id))
 }
 
 /// Evalúa los criterios de exclusión sobre un candidato.
@@ -733,5 +743,30 @@ mod tests {
         ids_in.sort_unstable();
         ids_out.sort_unstable();
         assert_eq!(ids_in, ids_out, "es una reordenación, no un filtro");
+    }
+
+    /// Helper `excluded_by_config`: coincidencia exacta, lista vacía no excluye.
+    #[test]
+    fn excluded_by_config_exact_match_only() {
+        let exclude = Some(vec![
+            "beam-contributor".to_owned(),
+            "other-model".to_owned(),
+        ]);
+        assert!(excluded_by_config("beam-contributor", exclude.as_deref()));
+        assert!(excluded_by_config("other-model", exclude.as_deref()));
+        assert!(
+            !excluded_by_config("beam", exclude.as_deref()),
+            "coincidencia exacta, no prefijo"
+        );
+        assert!(!excluded_by_config("contributor", exclude.as_deref()));
+        assert!(!excluded_by_config("unknown", exclude.as_deref()));
+        assert!(
+            !excluded_by_config("beam-contributor", None),
+            "None no excluye"
+        );
+        assert!(
+            !excluded_by_config("beam-contributor", Some(&[][..])),
+            "lista vacía no excluye"
+        );
     }
 }
