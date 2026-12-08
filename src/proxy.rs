@@ -2672,6 +2672,7 @@ mod tests {
     /// Modelo elegible (free + tool-calling) para precargar un catálogo.
     fn eligible_model(id: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -3244,6 +3245,7 @@ route:
     /// Modelo de pago elegible (precio positivo + tool-calling) de un catálogo.
     fn paid_model(id: &str, price: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -4417,6 +4419,7 @@ route:
     /// distintos (en USD por token, como los trae el catálogo).
     fn ledger_model(id: &str, prompt: &str, completion: &str) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,

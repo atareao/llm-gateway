@@ -299,6 +299,7 @@ mod tests {
     /// Entrada OpenRouter con `supported_parameters` y precios.
     fn or_entry(id: &str, context: u32, params: &[&str]) -> crate::discovery::ModelEntry {
         crate::discovery::ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
