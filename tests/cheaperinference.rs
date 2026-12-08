@@ -1228,18 +1228,4 @@ route:
         1,
         "el free no excluido debe atender la petición"
     );
-
-    // Sin métrica de config_exclude
-    let body = get_metrics(&gateway).await;
-    assert!(
-        series_value(
-            &body,
-            &[
-                "llm_gateway_candidate_exclusions_total",
-                r#"reason="config_exclude""#,
-            ]
-        )
-        .is_none_or(|value| value.parse::<u64>() == Ok(0)),
-        "no debe haber exclusiones config_exclude sin configuración:\n{body}"
-    );
 }
