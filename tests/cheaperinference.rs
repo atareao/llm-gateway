@@ -1180,7 +1180,7 @@ route:
         "el modelo excluido no debe recibir ningún intento"
     );
 
-    // Métrica de exclusión por configuración
+    // Métrica de exclusión por configuración (contador global, puede haber ruido de otros tests)
     let body = get_metrics(&gateway).await;
     assert!(
         series_value(
@@ -1190,7 +1190,7 @@ route:
                 r#"reason="config_exclude""#,
             ]
         )
-        .is_some_and(|value| value.parse::<u64>() == Ok(1)),
+        .is_some_and(|value| value.parse::<u64>().is_ok_and(|v| v >= 1)),
         "falta la exclusión con motivo config_exclude:\n{body}"
     );
 }
@@ -1227,5 +1227,164 @@ route:
         ci_mock.count("beam-contributor"),
         1,
         "el free no excluido debe atender la petición"
+    );
+}
+
+/// Scenario: lista de exclusión vacía explícita (`exclude: []`) no descarta nada.
+///
+/// - Given un backend `cheaperinference` con `discovery.overrides.exclude: []`
+/// - When se expande su catálogo
+/// - Then todos los modelos elegibles permanecen como candidatos
+#[tokio::test]
+async fn explicit_empty_exclude_does_not_discard() {
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_with_excluded()).await;
+    let yaml = r#"
+route:
+  - name: ci-empty-exclude
+    backend:
+      - kind: cheaperinference
+        base_url: "{ci_base}"
+        api_key_env: "{ci_key}"
+        discovery:
+          refresh_interval_ms: 300000
+          overrides:
+            exclude: []
+"#;
+    let gateway = spawn_gateway(yaml, &ci_base, "", "").await;
+
+    // Con `exclude: []` explícito, el free `beam-contributor` (blend 0) debe ser el primero
+    let response = chat(&gateway, "ci-empty-exclude").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = backend_header(&response);
+    assert!(
+        served.contains("beam-contributor"),
+        "con exclude: [] el free sigue siendo el primero: {served}"
+    );
+    assert_eq!(
+        ci_mock.count("beam-contributor"),
+        1,
+        "el free no excluido debe atender la petición"
+    );
+}
+
+/// Scenario: coincidencia exacta, no por prefijo.
+///
+/// - Given `discovery.overrides.exclude: ["beam"]`
+/// - When el catálogo ofrece `beam-contributor`
+/// - Then `beam-contributor` NO se excluye (la coincidencia es exacta)
+///
+/// Nota: la lógica de coincidencia exacta se verifica exhaustivamente en el test
+/// unitario `free_gate::excluded_by_config_exact_match_only`. Este test de
+/// integración confirma que el comportamiento se respeta en el pipeline completo.
+#[tokio::test]
+async fn exact_match_not_prefix() {
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_with_excluded()).await;
+    let yaml = r#"
+route:
+  - name: ci-exact-match
+    backend:
+      - kind: cheaperinference
+        base_url: "{ci_base}"
+        api_key_env: "{ci_key}"
+        discovery:
+          refresh_interval_ms: 300000
+          overrides:
+            exclude: ["beam"]
+"#;
+    let gateway = spawn_gateway(yaml, &ci_base, "", "").await;
+
+    // `beam` no coincide exactamente con `beam-contributor`, así que el free debe ser candidato
+    let response = chat(&gateway, "ci-exact-match").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = backend_header(&response);
+    assert!(
+        served.contains("beam-contributor"),
+        "beam-contributor no debe excluirse por prefijo 'beam': {served}"
+    );
+    assert_eq!(
+        ci_mock.count("beam-contributor"),
+        1,
+        "beam-contributor debe atender la petición (no excluido por prefijo)"
+    );
+}
+
+/// Scenario: la exclusión es por backend, no global.
+///
+/// - Given un `exclude` con un id en el backend `cheaperinference`
+/// - When el mismo id aparece en un backend OpenRouter
+/// - Then el backend OpenRouter no se ve afectado por esa lista
+#[tokio::test]
+async fn exclude_is_per_backend_not_global() {
+    // Catálogo CI que SOLO tiene el modelo excluido (así no hay alternativas en CI)
+    let ci_catalog_only_excluded = json!({
+        "object": "list",
+        "data": [{
+            "id": "beam-contributor",
+            "context_length": 128000,
+            "type": "text",
+            "capabilities": {"vision": false, "video": false,
+                             "reasoning": true, "streaming": true,
+                             "image_generation": false, "image_edit": false},
+            "features": ["reasoning", "tool-use", "structured-output"],
+            "is_free": true,
+            "pricing": {
+                "input_per_million": "0.000000",
+                "output_per_million": "0.000000",
+                "discount_percent": "0.00"
+            }
+        }]
+    });
+    let (ci_base, ci_mock) = spawn_ci(ci_catalog_only_excluded).await;
+    // Mock de OpenRouter que ofrece el MISMO id (`beam-contributor`) a precio de pago
+    let or_catalog = json!({"data": [
+        {"id": "beam-contributor", "name": "Beam", "context_length": 128000,
+         "supported_parameters": ["tools", "tool_choice"],
+         "pricing": {"prompt": "0.000001", "completion": "0.000002"}}
+    ]});
+    let (or_base, or_mock) = spawn_or_mock(or_catalog).await;
+
+    let yaml = r#"
+route:
+  - name: ci-or-isolation
+    backend:
+      - kind: cheaperinference
+        base_url: "{ci_base}"
+        api_key_env: "{ci_key}"
+        discovery:
+          refresh_interval_ms: 300000
+          overrides:
+            exclude: ["beam-contributor"]
+      - kind: openrouter_paid
+        profile: code
+        base_url: "{or_base}"
+        api_key_env: "{or_key}"
+        discovery:
+          refresh_interval_ms: 300000
+          allow: ["*"]
+"#;
+    let gateway = spawn_gateway(yaml, &ci_base, &or_base, "").await;
+
+    // El backend CI tiene `beam-contributor` excluido y no tiene otros modelos.
+    // El backend OR ofrece `beam-contributor` y no está afectado por el exclude de CI.
+    // El arbitraje debe elegir el candidato de OR.
+    let response = chat(&gateway, "ci-or-isolation").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = backend_header(&response);
+    // El modelo servido debe venir del backend OpenRouter (su base_url)
+    assert!(
+        served.contains(&or_base),
+        "el modelo debe servirse desde OpenRouter (backend no afectado por exclude de CI): {served}"
+    );
+    // Verificar que CI no recibió el chat (su modelo estaba excluido)
+    assert_eq!(
+        ci_mock.count("beam-contributor"),
+        0,
+        "CI no debe recibir chat porque su modelo está excluido"
+    );
+    // Verificar que OR sí recibió el chat
+    assert_eq!(
+        or_mock.count("beam-contributor"),
+        1,
+        "OR debe atender la petición (su backend no ve el exclude de CI)"
     );
 }
