@@ -3,23 +3,151 @@
 //! Cada ruta tiene un primario y un fallback; se simulan backends caídos con
 //! puertos sin nadie escuchando o mocks que devuelven `429`/`500`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use llm_gateway_rs::config::GatewayConfig;
 use llm_gateway_rs::proxy::{AppState, backend_id, router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 mod common;
+
+/// Comportamiento de un modelo en el mock de chat dinámico.
+#[derive(Clone, Debug)]
+struct DynamicChatBehaviour {
+    status: StatusCode,
+    /// Si `Some`, el handler nunca responde (cuelga hasta timeout del gateway).
+    hang: bool,
+}
+
+/// Estado del mock de backend dinámico (estilo OpenRouter): catálogo + comportamiento y contadores por modelo.
+struct DynamicBackendMock {
+    catalog: Value,
+    behaviours: Mutex<HashMap<String, DynamicChatBehaviour>>,
+    counts: Mutex<HashMap<String, usize>>,
+    default: DynamicChatBehaviour,
+}
+
+impl DynamicBackendMock {
+    fn new(catalog: Value) -> Self {
+        Self {
+            catalog,
+            behaviours: Mutex::new(HashMap::new()),
+            counts: Mutex::new(HashMap::new()),
+            default: DynamicChatBehaviour {
+                status: StatusCode::OK,
+                hang: false,
+            },
+        }
+    }
+
+    /// Configura un modelo para que cuelgue (FirstByteTimeout).
+    fn set_hang(&self, model: &str) {
+        self.behaviours.lock().expect("lock behaviours").insert(
+            model.to_owned(),
+            DynamicChatBehaviour {
+                status: StatusCode::OK,
+                hang: true,
+            },
+        );
+    }
+
+    /// Devuelve el contador de peticiones a `/v1/chat/completions` para un modelo.
+    fn count(&self, model: &str) -> usize {
+        *self
+            .counts
+            .lock()
+            .expect("lock counts")
+            .get(model)
+            .unwrap_or(&0)
+    }
+
+    fn behaviour(&self, model: &str) -> DynamicChatBehaviour {
+        *self
+            .counts
+            .lock()
+            .expect("lock counts")
+            .entry(model.to_owned())
+            .or_insert(0) += 1;
+        self.behaviours
+            .lock()
+            .expect("lock behaviours")
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| self.default.clone())
+    }
+}
+
+/// Handler para `GET /v1/models` del mock dinámico.
+async fn dynamic_models_handler(State(mock): State<Arc<DynamicBackendMock>>) -> Response {
+    axum::Json(mock.catalog.clone()).into_response()
+}
+
+/// Handler para `POST /v1/chat/completions` del mock dinámico.
+/// Si `hang == true`, nunca responde (simula FirstByteTimeout).
+async fn dynamic_chat_handler(
+    State(mock): State<Arc<DynamicBackendMock>>,
+    body: Bytes,
+) -> Response {
+    let model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let behaviour = mock.behaviour(&model);
+
+    if behaviour.hang {
+        // Nunca responde: el gateway aplicará su timeout (FirstByteTimeout).
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+
+    (behaviour.status, axum::Json(json!({"model": model}))).into_response()
+}
+
+/// Levanta un mock de backend dinámico (OpenRouter-style) que sirve `GET /v1/models`
+/// y `POST /v1/chat/completions` en el mismo host. Devuelve su `base_url` (incluye `/v1`).
+async fn spawn_dynamic_backend(catalog: Value) -> (String, Arc<DynamicBackendMock>) {
+    let mock = Arc::new(DynamicBackendMock::new(catalog));
+    let app = Router::new()
+        .route("/v1/models", get(dynamic_models_handler))
+        .route("/v1/chat/completions", post(dynamic_chat_handler))
+        .with_state(Arc::clone(&mock));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve mock");
+    });
+    (format!("http://{addr}/v1"), mock)
+}
+
+/// Catálogo con un modelo free elegible (con tool-calling, pricing 0).
+fn dynamic_hang_catalog() -> Value {
+    json!({"data": [{
+        "id": "free/hang-model:free",
+        "name": "Hang Model",
+        "context_length": 200000,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {"prompt": "0", "completion": "0"}
+    }]})
+}
 
 /// Mock que devuelve (echo) el JSON recibido.
 async fn spawn_echo_backend() -> String {
@@ -757,5 +885,117 @@ async fn dead_backend_port_is_not_reusable() {
     assert!(
         TcpListener::bind(addr).await.is_err(),
         "el puerto de dead_backend no debe quedar libre: {addr}"
+    );
+}
+
+/// Scenario (bug #87): backend dinámico con `FirstByteTimeout` → el modelo
+/// debe entrar en blacklist transitoria y no reintentarse en la siguiente petición.
+///
+/// - Backend dinámico `openrouter_free` con `discovery.blacklist_cooldown_ms`
+///   y un modelo `free/hang-model:free` cuyo chat cuelga (FirstByteTimeout).
+/// - Fallback estático que responde 200 OK.
+/// - 1ª petición: dinámico cuelga → timeout → failover al fallback.
+/// - 2ª petición: modelo ya en blacklist → solo fallback (dinámico NO contactado).
+///
+/// Antes del fix: la 2ª petición vuelve a contactar el dinámico (contador = 2).
+/// Tras el fix: contador del chat del dinámico se queda en 1.
+#[tokio::test]
+async fn dynamic_backend_first_byte_timeout_blacklists_model() {
+    // Configura el mock dinámico: catálogo con un modelo free que declara tools.
+    let catalog = dynamic_hang_catalog();
+    let (dyn_base, dyn_mock) = spawn_dynamic_backend(catalog).await;
+    // El modelo cuelga en chat (FirstByteTimeout).
+    dyn_mock.set_hang("free/hang-model:free");
+
+    // Fallback estático que responde 200 OK y cuenta peticiones.
+    let (fallback_base, fallback_counter) = spawn_counting_backend().await;
+
+    // Config YAML: ruta con dinámico (timeout corto) + fallback estático.
+    let yaml = format!(
+        r#"
+route:
+  - name: hang-route
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{dyn_base}"
+        api_key_env: "FAKE_KEY"
+        timeout_ms: 300
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+      - base_url: "{fallback_base}"
+        model: "fallback/model"
+"#
+    );
+
+    // Fija la API key falsa para el backend dinámico.
+    unsafe {
+        std::env::set_var("FAKE_KEY", "fake-key");
+    }
+
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let state = AppState::new(config).expect("construir AppState");
+    let app = router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve gateway");
+    });
+    let gateway = format!("http://{addr}");
+
+    // 1ª petición: dinámico cuelga → timeout (300 ms) → failover al fallback.
+    let response1 = post_chat(&gateway, json!({"model": "hang-route", "messages": []})).await;
+    assert_eq!(
+        response1.status(),
+        reqwest::StatusCode::OK,
+        "1ª petición debe atenderse por fallback"
+    );
+    assert_eq!(
+        backend_header(&response1),
+        format!("{fallback_base}#fallback/model"),
+        "1ª petición debe ser servida por el fallback"
+    );
+    // El dinámico debe haber sido contactado exactamente 1 vez.
+    assert_eq!(
+        dyn_mock.count("free/hang-model:free"),
+        1,
+        "el dinámico debe recibir exactamente 1 intento en la 1ª petición"
+    );
+    // Fallback recibe 1 petición.
+    assert_eq!(
+        fallback_counter.load(Ordering::SeqCst),
+        1,
+        "el fallback debe recibir 1 petición en la 1ª ronda"
+    );
+
+    // 2ª petición: el modelo del dinámico ya debe estar en blacklist transitoria
+    // (cooldown 60s >> tiempo entre peticiones), así que NO debe generar candidatos.
+    let response2 = post_chat(&gateway, json!({"model": "hang-route", "messages": []})).await;
+    assert_eq!(
+        response2.status(),
+        reqwest::StatusCode::OK,
+        "2ª petición debe atenderse"
+    );
+    assert_eq!(
+        backend_header(&response2),
+        format!("{fallback_base}#fallback/model"),
+        "2ª petición debe ser servida por el fallback (dinámico en blacklist)"
+    );
+    // CLAVE DEL BUG: el contador del chat del dinámico DEBE seguir en 1.
+    // Antes del fix, volvería a contactar el dinámico y el contador sería 2.
+    assert_eq!(
+        dyn_mock.count("free/hang-model:free"),
+        1,
+        "BUG #87: el modelo en blacklist no debe reintentarse; contador debe ser 1, no 2"
+    );
+    // Fallback recibe la 2ª petición (total 2).
+    assert_eq!(
+        fallback_counter.load(Ordering::SeqCst),
+        2,
+        "el fallback debe recibir la 2ª petición"
     );
 }

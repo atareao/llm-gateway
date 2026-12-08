@@ -1698,6 +1698,17 @@ async fn route_with_failover(
                     result,
                     attempt_started.elapsed(),
                 );
+                // Blacklist dinámica: fallo de transporte / first-byte timeout
+                // marca el modelo durante el cooldown configurado.
+                if let Some(cooldown) = candidate.dynamic_cooldown {
+                    state.discovery.blacklist().mark(&candidate.model, cooldown);
+                    tracing::warn!(
+                        model = %candidate.model,
+                        result = result.label(),
+                        cooldown_ms = cooldown.as_millis() as u64,
+                        "modelo dinámico en blacklist por fallo de transporte/timeout"
+                    );
+                }
                 tracing::warn!(
                     backend = %candidate_id,
                     result = result.label(),
