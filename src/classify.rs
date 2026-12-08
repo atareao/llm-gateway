@@ -358,6 +358,7 @@ mod tests {
     /// Modelo elegible con nombre y contexto.
     fn model(id: &str, name: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: Some(name.to_owned()),
             description: None,
@@ -782,6 +783,7 @@ mod tests {
     /// Modelo de pago con precios, contexto y tool-calling explícitos.
     fn paid_model(id: &str, prompt: &str, completion: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,

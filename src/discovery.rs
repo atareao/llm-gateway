@@ -57,6 +57,9 @@ const SECS_PER_DAY: u64 = 24 * 60 * 60;
 pub struct ModelEntry {
     /// Identificador del modelo (p. ej. `deepseek/deepseek-r1:free`).
     pub id: String,
+    /// Slug canónico del modelo en el proveedor (equivalencia entre alias).
+    #[serde(default)]
+    pub canonical_slug: Option<String>,
     /// Nombre legible (opcional).
     #[serde(default)]
     pub name: Option<String>,
@@ -72,6 +75,56 @@ pub struct ModelEntry {
     /// Parámetros soportados por el modelo; se exige `tools` y `tool_choice`.
     #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
+}
+
+/// Identidad canónica de una entrada del catálogo: `canonical_slug` si está
+/// presente y no vacío; si no, el propio `id`.
+fn canonical_identity(entry: &ModelEntry) -> &str {
+    match entry.canonical_slug.as_deref() {
+        Some(slug) if !slug.trim().is_empty() => slug,
+        _ => &entry.id,
+    }
+}
+
+/// Deduplica modelos por identidad canónica conservando un representante
+/// estable: se prefiere la entrada cuyo `id == canonical_slug`; en su
+/// defecto, la primera por orden de catálogo. Mantiene el orden de primera
+/// aparición de la identidad.
+fn dedup_by_canonical(entries: &[ModelEntry]) -> Vec<ModelEntry> {
+    let mut first_index: HashMap<String, usize> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut chosen: HashMap<String, ModelEntry> = HashMap::new();
+
+    for entry in entries {
+        let identity = canonical_identity(entry).to_owned();
+        if !first_index.contains_key(&identity) {
+            first_index.insert(identity.clone(), order.len());
+            order.push(identity.clone());
+            chosen.insert(identity.clone(), entry.clone());
+            continue;
+        }
+
+        // Preferimos la entrada cuyo id coincide con la identidad canónica.
+        let replace = {
+            let current = chosen.get(&identity);
+            match current {
+                Some(current) => {
+                    let current_is_canonical = current.id == identity;
+                    let candidate_is_canonical = entry.id == identity;
+                    !current_is_canonical && candidate_is_canonical
+                }
+                None => true,
+            }
+        };
+        if replace {
+            chosen.insert(identity, entry.clone());
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|identity| chosen.remove(&identity))
+        .collect()
 }
 
 /// Precios de un modelo. Los valores llegan como cadena o número según el
@@ -1725,6 +1778,7 @@ impl Registry {
         request_tokens: Option<u64>,
     ) -> Vec<String> {
         let eligible = free_eligible_models(catalog, entry, request_tokens, &self.metrics);
+        let eligible = dedup_by_canonical(&eligible);
         let ordered = classify(&eligible, entry.classify_context());
         self.metrics
             .record_discovery_profile(&entry.base_url, entry.profile, ordered.len());
@@ -1783,10 +1837,11 @@ impl Registry {
     ) -> Vec<String> {
         self.warn_unmatched_allow(entry, catalog);
 
+        let catalog = dedup_by_canonical(catalog);
         let context = PaidContext::new(Some(entry.criteria.min_context), &entry.allow);
         let mut candidates = self
             .blacklist
-            .retain_eligible(&classify_paid(catalog, context));
+            .retain_eligible(&classify_paid(&catalog, context));
         // Criterios globales que la clasificación de pago no cubre (inestables
         // con `exclude_unstable`, contexto de la petición estimada). Cada
         // exclusión se contabiliza con su motivo (change
@@ -1824,7 +1879,7 @@ impl Registry {
 
         let mut selections = self.write_selections();
         let sticky = selections.get(&(route, backend)).cloned();
-        let cheapest_blend = blend_of(catalog, &cheapest);
+        let cheapest_blend = blend_of(&catalog, &cheapest);
 
         let chosen = match &sticky {
             Some(selection) if selection.model != cheapest => {
@@ -1847,7 +1902,7 @@ impl Registry {
             Some(selection) if selection.model == chosen => selection.chosen_at,
             _ => Instant::now(),
         };
-        let observed = blend_of(catalog, &chosen);
+        let observed = blend_of(&catalog, &chosen);
         selections.insert(
             (route, backend),
             PaidSelection {
@@ -1866,7 +1921,7 @@ impl Registry {
             &entry.base_url,
             sticky.as_ref().map(|selection| selection.model.as_str()),
             &chosen,
-            catalog,
+            &catalog,
             &candidates,
             now_ms(),
         ) {
@@ -1964,9 +2019,19 @@ impl Registry {
                 continue;
             };
             let eligible = free_eligible_models(&catalog, entry, None, &self.metrics);
+            let eligible = dedup_by_canonical(&eligible);
+            let by_identity: HashMap<&str, &str> = eligible
+                .iter()
+                .map(|model| (model.id.as_str(), canonical_identity(model)))
+                .collect();
             for id in classify(&eligible, entry.classify_context()) {
-                if !seen.contains(&id) {
-                    seen.insert(id.clone());
+                let identity = by_identity
+                    .get(id.as_str())
+                    .copied()
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                if !seen.contains(&identity) {
+                    seen.insert(identity);
                     ids.push(id);
                 }
             }
@@ -2136,6 +2201,7 @@ mod tests {
 
     fn entry(id: &str, params: &[&str], prompt: Value, completion: Value) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -2977,6 +3043,7 @@ route:
     /// Modelo de pago con precios, contexto y tool-calling explícitos.
     fn paid_entry(id: &str, prompt: &str, completion: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -3387,6 +3454,7 @@ route:
     /// Modelo con precios crudos como `Value` (número o cadena, válido o no).
     fn raw_priced(id: &str, prompt: Value, completion: Value) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -3402,6 +3470,7 @@ route:
     /// Modelo presente en el catálogo sin campo `pricing`.
     fn unpriced_entry(id: &str) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,

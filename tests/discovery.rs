@@ -513,3 +513,139 @@ async fn failed_refresh_increments_failure_counter() {
         "el fallo real debe contarse con result=\"failure\":\n{text}"
     );
 }
+
+/// RED (issue #94): dos alias de OpenRouter que comparten `canonical_slug` deben
+/// colapsar a UN solo candidato (la identidad canónica), no ocupar dos posiciones
+/// del failover. Hoy la dedup es solo por id exacto, así que este test FALLA.
+#[tokio::test]
+async fn aliases_with_same_canonical_slug_collapse_to_one_candidate() {
+    let body = json!({
+        "data": [
+            {
+                "id": "z-ai/glm-flash-latest",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM Flash (alias)",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            },
+            {
+                "id": "z-ai/glm-5.3-flash",
+                "canonical_slug": "z-ai/glm-5.3-flash",
+                "name": "GLM 5.3 Flash",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }
+        ]
+    });
+    let base = spawn_models_server(body).await;
+    let yaml = format!(
+        r#"
+route:
+  - name: code
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          blacklist_cooldown_ms: 60000
+          allow: ["z-ai/glm-5.*-flash"]
+"#
+    );
+    let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache
+        .refresh()
+        .await
+        .expect("el catálogo mock debe cargarse");
+
+    let candidates = registry.expand(0, 0, None).await;
+
+    // Comportamiento deseado: una sola identidad canónica en el failover,
+    // conservando la entrada cuyo id coincide con el canonical_slug.
+    assert_eq!(
+        candidates,
+        vec!["z-ai/glm-5.3-flash".to_owned()],
+        "dos alias con el mismo canonical_slug deben colapsar a un candidato; candidatos: {candidates:?}"
+    );
+}
+
+/// RED (issue #94): dos modelos con `canonical_slug` distinto no deben
+/// colapsar: ambos son candidatos legítimos.
+#[tokio::test]
+async fn models_with_different_canonical_slug_remain_separate_candidates() {
+    let body = json!({
+        "data": [
+            {
+                "id": "acme/alpha:free",
+                "canonical_slug": "acme/alpha",
+                "name": "Alpha",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            },
+            {
+                "id": "acme/beta:free",
+                "canonical_slug": "acme/beta",
+                "name": "Beta",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }
+        ]
+    });
+    let base = spawn_models_server(body).await;
+    let config = config_for(&base);
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache
+        .refresh()
+        .await
+        .expect("el catálogo mock debe cargarse");
+
+    let mut candidates = registry.expand(0, 0, None).await;
+    candidates.sort();
+
+    assert_eq!(
+        candidates,
+        vec!["acme/alpha:free".to_owned(), "acme/beta:free".to_owned()],
+        "canonical_slug distintos no deben colapsar; candidatos: {candidates:?}"
+    );
+}
+
+/// RED (issue #94): una entrada sin `canonical_slug` usa su `id` como identidad
+/// (comportamiento actual preservado).
+#[tokio::test]
+async fn entry_without_canonical_slug_uses_id_as_identity() {
+    let body = json!({
+        "data": [
+            {
+                "id": "acme/solo:free",
+                "name": "Solo",
+                "context_length": 200000,
+                "supported_parameters": ["tools", "tool_choice"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }
+        ]
+    });
+    let base = spawn_models_server(body).await;
+    let config = config_for(&base);
+    let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+    let cache = registry.catalog(&base).expect("caché del mock");
+    cache
+        .refresh()
+        .await
+        .expect("el catálogo mock debe cargarse");
+
+    let candidates = registry.expand(0, 0, None).await;
+
+    assert_eq!(
+        candidates,
+        vec!["acme/solo:free".to_owned()],
+        "sin canonical_slug la identidad debe ser el id; candidatos: {candidates:?}"
+    );
+}
