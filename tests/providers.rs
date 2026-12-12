@@ -498,6 +498,7 @@ fn candidate(
         output_price_per_m,
         config_order,
         available,
+        cost_markup: 0.0,
     }
 }
 
