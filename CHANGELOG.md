@@ -1,4 +1,57 @@
 # Changelog
+## [0.10.0] - 2026-12-12
+
+### Bug Fixes
+
+- *(free-gate)* Hallazgos de auditoría (precio desconocido excluye, race de gauge, spec de blacklist)
+- *(free-gate)* Marca persistente condicionada a capacidad declarada + ajustes de auditoría
+- *(proxy)* Blacklist transitoria de modelos dinámicos ante timeout de primer byte y errores de transporte
+- *(discovery)* Conservar grupo canónico de pago si el representante está bloqueado (#100)
+
+### Documentation
+
+- *(openspec)* Change add-dynamic-free-gate (issue #83)
+- *(openspec)* Criterios globales, min_context 128k y blacklist global en add-dynamic-free-gate (issue #83)
+- *(free-gate)* Documentación, ejemplos de config y README
+- *(openspec)* Marcar tasks completadas de add-dynamic-free-gate (issue #83)
+- *(free-gate)* Follow-ups de auditoría
+- *(openspec)* Proposal, tasks y plan del fix de flakiness del gauge (#89)
+- *(openspec)* Propuesta add-cheaperinference-model-exclusions (issue #86)
+- *(gateway)* Exclusión de modelos por backend CheaperInference (issue #86)
+- *(openspec)* Propuesta y plan para blacklist ante timeouts de transporte (#87)
+- *(proxy)* Documentar blacklist transitoria ante fallos de transporte (#87)
+- *(openspec)* Propuesta y plan para dedup de alias de catálogo (#94)
+- *(discovery)* Documentar dedup de alias de catálogo (#94)
+
+### Features
+
+- *(free-gate)* Criterios de elegibilidad globales, tier free y gate por proveedor (issue #83)
+- *(free-gate)* Blacklist persistente global y métricas
+- *(gateway)* Excluir modelos de cheaperinference vía discovery.overrides.exclude
+- *(discovery)* Deduplicar alias de catálogo por canonical_slug
+- *(routing)* Aplicar markup de coste por proveedor en la selección (#99)
+
+### Miscellaneous Tasks
+
+- *(openspec)* Archive add-dynamic-free-gate (issue #83)
+- *(openspec)* Archivar changes #86 y #89 y sus planes (PLAN-026, PLAN-027)
+- *(openspec)* Archivar change #87 y PLAN-028
+- *(openspec)* Archivar change #94 y PLAN-029
+
+### Refactor
+
+- *(discovery)* Dedup tras elegibilidad y sticky estable por canonical_slug
+
+### Testing
+
+- *(free-gate)* Tests RED de criterios, prioridad y gate por proveedor
+- *(free-gate)* Tests RED de blacklist persistente y métricas
+- *(free-gate)* E2e de blacklist persistente
+- *(gateway)* Serializar tests del gauge global de blacklist (issue #89)
+- *(gateway)* Casos RED para exclusión de modelos en cheaperinference
+- *(gateway)* Aislar caso sin exclusión de la métrica global
+- *(gateway)* Cubrir escenarios 3-4 de la spec (aislamiento por backend y coincidencia exacta)
+- *(proxy)* Cubrir SendError::Transport, backend estático y env var sin carrera (#87)
 ## [0.9.0] - 2026-12-07
 
 ### Bug Fixes
