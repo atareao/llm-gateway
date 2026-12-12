@@ -99,8 +99,9 @@ fn is_canonical(entry: &ModelEntry, identity: &str) -> bool {
 /// (c) la primera por orden de catálogo. Mantiene el orden de primera
 /// aparición de la identidad.
 ///
-/// El llamador debe pasar solo entradas ya elegibles: deduplicar antes de
-/// clasificar podría descartar la única entrada que clasifica.
+/// El llamador debe pasar solo entradas ya elegibles (clasificación, y en el
+/// tier de pago también blacklist y gate): deduplicar antes de filtrar podría
+/// descartar la única entrada del grupo que sobrevive.
 fn dedup_by_canonical(entries: &[ModelEntry], sticky: Option<&str>) -> Vec<ModelEntry> {
     let rank = |entry: &ModelEntry, identity: &str| {
         (
@@ -1857,9 +1858,10 @@ impl Registry {
         self.warn_unmatched_allow(entry, catalog);
 
         // El sticky se lee antes del dedup para conservar su alias como
-        // representante. El dedup va DESPUÉS de la elegibilidad (solo entre
-        // candidatos que classify_paid ya aceptó): nunca sobre el catálogo
-        // completo, o podría descartarse la única entrada elegible del grupo.
+        // representante. El dedup va DESPUÉS de la elegibilidad, blacklist y
+        // gate — solo entre entradas que sobrevivieron a
+        // classify+blacklist+gate; nunca sobre el catálogo completo, o podría
+        // descartarse la única entrada elegible del grupo.
         let sticky_model = self
             .paid_selections
             .read()
@@ -1882,35 +1884,43 @@ impl Registry {
             .into_iter()
             .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
             .collect();
-        let eligible_ids: Vec<String> =
-            dedup_by_canonical(&eligible_entries, sticky_model.as_deref())
-                .into_iter()
-                .map(|model| model.id)
-                .collect();
-        let mut candidates = self.blacklist.retain_eligible(&eligible_ids);
+        // Blacklist antes del dedup (purga cooldowns) para no perder el grupo
+        // cuando solo el representante está bloqueado.
+        let eligible_ids: Vec<String> = eligible_entries.iter().map(|m| m.id.clone()).collect();
+        let allowed_ids = self.blacklist.retain_eligible(&eligible_ids);
+        let allowed: HashSet<&str> = allowed_ids.iter().map(String::as_str).collect();
+        let after_blacklist: Vec<ModelEntry> = eligible_entries
+            .into_iter()
+            .filter(|model| allowed.contains(model.id.as_str()))
+            .collect();
         // Criterios globales que la clasificación de pago no cubre (inestables
         // con `exclude_unstable`, contexto de la petición estimada). Cada
         // exclusión se contabiliza con su motivo (change
-        // `add-dynamic-free-gate`).
-        candidates.retain(|id| {
-            let Some(model) = by_id.get(id.as_str()) else {
-                return false;
-            };
-            let features = crate::free_gate::CandidateFeatures::from_openrouter(model);
-            match crate::free_gate::evaluate(
-                &model.id,
-                &features,
-                model.context_length,
-                &entry.criteria,
-                request_tokens,
-            ) {
-                Some(reason) => {
-                    self.metrics.record_candidate_exclusion(reason, 1);
-                    false
+        // `add-dynamic-free-gate`). Se aplica antes del dedup por la misma
+        // razón que la blacklist.
+        let survivors: Vec<ModelEntry> = after_blacklist
+            .into_iter()
+            .filter(|model| {
+                let features = crate::free_gate::CandidateFeatures::from_openrouter(model);
+                match crate::free_gate::evaluate(
+                    &model.id,
+                    &features,
+                    model.context_length,
+                    &entry.criteria,
+                    request_tokens,
+                ) {
+                    Some(reason) => {
+                        self.metrics.record_candidate_exclusion(reason, 1);
+                        false
+                    }
+                    None => true,
                 }
-                None => true,
-            }
-        });
+            })
+            .collect();
+        let candidates: Vec<String> = dedup_by_canonical(&survivors, sticky_model.as_deref())
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
 
         let Some(cheapest) = candidates.first().cloned() else {
             // Sin candidatos elegibles (lista curada vacía, sin coincidencias o
@@ -3485,6 +3495,179 @@ route:
             improvement > raw_improvement,
             "con blends crudos el candidato parece más caro (mejora {raw_improvement}); \
              con efectivos la mejora es {improvement}"
+        );
+    }
+
+    /// Entrada de pago de un grupo canónico (issue #97): `paid_entry` con
+    /// `canonical_slug` y parámetros explícitos (el gate lee
+    /// `supported_parameters` vía `CandidateFeatures::from_openrouter`).
+    fn paid_group_entry(
+        id: &str,
+        slug: &str,
+        params: &[&str],
+        prompt: &str,
+        completion: &str,
+        context_length: u32,
+    ) -> ModelEntry {
+        ModelEntry {
+            canonical_slug: Some(slug.to_owned()),
+            supported_parameters: Some(params.iter().map(|p| (*p).to_owned()).collect()),
+            ..paid_entry(id, prompt, completion, context_length)
+        }
+    }
+
+    /// Issue #97 (RED): si el representante canónico está en blacklist, el
+    /// grupo debe sobrevivir representado por el alias sano.
+    #[tokio::test]
+    async fn paid_group_survives_when_canonical_representative_blacklisted() {
+        let _guard = blacklist_gauge_guard();
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let registry = paid_registry(
+            PAID_BASE,
+            "          allow: [\"acme/*\"]\n",
+            vec![canonical, alias],
+        );
+        registry
+            .blacklist()
+            .mark("acme/flash", Duration::from_secs(60));
+
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash-latest".to_owned()],
+            "el grupo sobrevive con el alias no canónico cuando el canónico está en blacklist"
+        );
+    }
+
+    /// Issue #97 (RED): el sticky solo manda si sobrevive; si está en
+    /// blacklist, el grupo sobrevive con el canónico.
+    #[tokio::test]
+    async fn paid_group_survives_when_sticky_blacklisted() {
+        let _guard = blacklist_gauge_guard();
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let registry = paid_registry(
+            PAID_BASE,
+            "          allow: [\"acme/*\"]\n",
+            vec![alias.clone()],
+        );
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash-latest".to_owned()],
+            "con solo el alias en catálogo queda como selección pegajosa"
+        );
+
+        registry
+            .catalog(PAID_BASE)
+            .expect("caché del backend de pago")
+            .seed(vec![canonical, alias]);
+        registry
+            .blacklist()
+            .mark("acme/flash-latest", Duration::from_secs(60));
+
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash".to_owned()],
+            "con el sticky en blacklist el grupo sobrevive representado por el canónico"
+        );
+    }
+
+    /// Issue #97 (RED): si el gate excluye al representante (sin `reasoning`
+    /// declarado con `capabilities: [reasoning]`), el grupo sobrevive con el
+    /// alias que sí pasa el gate.
+    #[tokio::test]
+    async fn paid_group_survives_when_representative_excluded_by_gate() {
+        let _guard = blacklist_gauge_guard();
+        let discovery = "          allow: [\"acme/*\"]\n          eligibility:\n            capabilities: [reasoning]\n            min_context: 128000\n";
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice", "reasoning"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let registry = paid_registry(PAID_BASE, discovery, vec![canonical, alias]);
+
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash-latest".to_owned()],
+            "el grupo sobrevive con el alias que pasa el gate cuando el representante queda excluido"
+        );
+    }
+
+    /// Issue #97 (regresión): con todos los alias en blacklist el grupo no
+    /// aparece (comportamiento actual, sin cambios).
+    #[tokio::test]
+    async fn paid_group_absent_when_all_aliases_blocked() {
+        let _guard = blacklist_gauge_guard();
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let registry = paid_registry(
+            PAID_BASE,
+            "          allow: [\"acme/*\"]\n",
+            vec![canonical, alias],
+        );
+        registry
+            .blacklist()
+            .mark("acme/flash", Duration::from_secs(60));
+        registry
+            .blacklist()
+            .mark("acme/flash-latest", Duration::from_secs(60));
+
+        assert!(
+            registry.expand(0, 0, None).await.is_empty(),
+            "con todos los alias bloqueados el grupo no aparece"
         );
     }
 
