@@ -954,6 +954,7 @@ fn arbitrate_candidates(
                 output_price_per_m: pout,
                 config_order: candidate.slot,
                 available: true,
+                cost_markup: route.backend[candidate.slot].effective_cost_markup(),
             },
         ));
     }
@@ -2689,6 +2690,7 @@ mod tests {
     fn static_backend() -> Backend {
         Backend {
             kind: BackendKind::Static,
+            cost_markup: None,
             base_url: "http://localhost:11434/v1".to_owned(),
             model: Some("qwen2.5:7b-instruct".to_owned()),
             api_key_env: Some("K".to_owned()),

@@ -27,8 +27,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::classify::{
-    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, blend_price, classify,
-    classify_paid, matches_allow,
+    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, classify, classify_paid,
+    effective_blend_price, matches_allow,
 };
 use crate::config::{ClassifyOverrides, DEFAULT_REFRESH_INTERVAL_MS, GatewayConfig, Profile};
 use crate::metrics::Metrics;
@@ -1114,16 +1114,17 @@ fn purge_expired(entries: &mut HashMap<String, Instant>) {
     entries.retain(|_, until| *until > now);
 }
 
-/// `blend` de un modelo del catálogo por identificador (`0` si no está).
+/// `blend` efectivo de un modelo del catálogo por identificador (`0` si no
+/// está), escalado por el `cost_markup` del backend correspondiente.
 ///
 /// La clasificación de pago devuelve identificadores; el precio observado se
 /// recupera del catálogo cacheado en el momento de la elección.
-fn blend_of(catalog: &[ModelEntry], id: &str) -> f64 {
+fn blend_of(catalog: &[ModelEntry], id: &str, cost_markup: f64) -> f64 {
     catalog
         .iter()
         .find(|model| model.id == id)
         .and_then(|model| model.pricing.as_ref())
-        .map_or(0.0, blend_price)
+        .map_or(0.0, |pricing| effective_blend_price(pricing, cost_markup))
 }
 
 /// Mejora relativa de `cheaper` frente al precio observado `current`.
@@ -1174,6 +1175,8 @@ struct DynamicBackend {
     reselect_interval: Duration,
     /// Mejora relativa mínima de precio exigida para cambiar de modelo de pago.
     min_price_delta: f64,
+    /// Markup de coste efectivo del backend (solo selección/routing).
+    cost_markup: f64,
     /// Rotación round-robin del tier free (opt-in vía `discovery.rotation`).
     rotation: bool,
     /// Contador de rotación del tier free; solo se usa con `rotation = true`.
@@ -1209,7 +1212,7 @@ struct QuotaTarget {
 struct PaidSelection {
     /// Identificador del modelo elegido.
     model: String,
-    /// `blend` observado en el momento de la elección.
+    /// Blend efectivo (con markup) observado en el momento de la elección.
     blend: f64,
     /// Instante de la elección.
     chosen_at: Instant,
@@ -1472,6 +1475,7 @@ impl Registry {
                         .map_or(crate::config::DEFAULT_MIN_PRICE_DELTA, |discovery| {
                             discovery.min_price_delta
                         }),
+                    cost_markup: backend.effective_cost_markup(),
                     rotation: discovery.is_some_and(|discovery| discovery.rotation),
                     rotation_counter: AtomicUsize::new(0),
                 });
@@ -1869,7 +1873,11 @@ impl Registry {
             .iter()
             .map(|model| (model.id.as_str(), model))
             .collect();
-        let context = PaidContext::new(Some(entry.criteria.min_context), &entry.allow);
+        let context = PaidContext::with_cost_markup(
+            Some(entry.criteria.min_context),
+            &entry.allow,
+            entry.cost_markup,
+        );
         let eligible_entries: Vec<ModelEntry> = classify_paid(catalog, context)
             .into_iter()
             .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
@@ -1913,7 +1921,7 @@ impl Registry {
 
         let mut selections = self.write_selections();
         let sticky = selections.get(&(route, backend)).cloned();
-        let cheapest_blend = blend_of(catalog, &cheapest);
+        let cheapest_blend = blend_of(catalog, &cheapest, entry.cost_markup);
 
         let chosen = match &sticky {
             Some(selection) if selection.model != cheapest => {
@@ -1936,7 +1944,7 @@ impl Registry {
             Some(selection) if selection.model == chosen => selection.chosen_at,
             _ => Instant::now(),
         };
-        let observed = blend_of(catalog, &chosen);
+        let observed = blend_of(catalog, &chosen, entry.cost_markup);
         selections.insert(
             (route, backend),
             PaidSelection {
@@ -3418,6 +3426,150 @@ route:
             order,
             vec!["acme/flash-b".to_owned()],
             "si el pegajoso sale del catálogo se pasa de inmediato al más barato"
+        );
+    }
+
+    /// Scenario: `blend_of` aplica el markup del backend al blend crudo.
+    #[test]
+    fn blend_of_applies_markup_of_its_backend() {
+        // Blend crudo 0.4375 (0.75·0.5 + 0.25·0.25).
+        let catalog = vec![paid_entry("acme/flash-a", "0.5", "0.25", 200_000)];
+
+        assert_eq!(blend_of(&catalog, "acme/flash-a", 0.0), 0.4375);
+
+        let effective = blend_of(&catalog, "acme/flash-a", 0.20);
+        assert!(
+            (effective - 0.525).abs() < 1e-12,
+            "blend crudo 0.4375 con markup 0.20 ⇒ 0.525; obtenido {effective}"
+        );
+    }
+
+    /// Scenario: la reselección compara blends efectivos de cada backend. El
+    /// actual (OpenRouter, crudo 1.0, efectivo 1.2) sale más caro que el
+    /// candidato (CheaperInference, crudo 1.1, efectivo 1.1), al revés que
+    /// con los blends crudos.
+    ///
+    /// Nota: la mejora efectiva (1.2→1.1) es ≈8.3 %, por debajo del
+    /// `min_price_delta` por defecto (0.20), así que la decisión de cambiar
+    /// sigue sujeta a la histéresis habitual; lo que fija este test es la
+    /// base de comparación (efectiva) frente a la cruda.
+    #[test]
+    fn reselect_compares_effective_blends() {
+        let catalog = vec![
+            paid_entry("acme/openrouter-model", "1.0", "1.0", 200_000),
+            paid_entry("acme/cheaper-model", "1.1", "1.1", 200_000),
+        ];
+        let current_effective = blend_of(&catalog, "acme/openrouter-model", 0.20);
+        let candidate_effective = blend_of(&catalog, "acme/cheaper-model", 0.0);
+        assert!(
+            (current_effective - 1.2).abs() < 1e-12,
+            "actual OpenRouter: crudo 1.0 × 1.2 = 1.2; obtenido {current_effective}"
+        );
+        assert!(
+            (candidate_effective - 1.1).abs() < 1e-9,
+            "candidato sin markup: crudo 1.1; obtenido {candidate_effective}"
+        );
+
+        let improvement = relative_price_improvement(current_effective, candidate_effective);
+        let raw_improvement = relative_price_improvement(1.0, 1.1);
+
+        assert!(
+            candidate_effective < current_effective,
+            "en coste efectivo el candidato es más barato ({candidate_effective} < {current_effective})"
+        );
+        assert!(
+            improvement > 0.0,
+            "mejora efectiva positiva frente a min_price_delta: {improvement}"
+        );
+        assert!(
+            improvement > raw_improvement,
+            "con blends crudos el candidato parece más caro (mejora {raw_improvement}); \
+             con efectivos la mejora es {improvement}"
+        );
+    }
+
+    /// Scenario: `expand_paid` (flujo real del registry) usa blends efectivos.
+    ///
+    /// Alcance honesto: dentro de `expand_paid` la comparación es por entrada
+    /// de backend (un único catálogo/markup por llamada), así que la inversión
+    /// cross-proveedor (crudo menor pero efectivo mayor) no es alcanzable aquí
+    /// sin refactor; esa comparación por lados la fijan
+    /// `reselect_compares_effective_blends` y los tests de arbitraje en
+    /// `providers`. Este test ejercita el flujo real con un backend
+    /// `openrouter_paid` con `cost_markup: 0.20`: el blend guardado en la
+    /// selección pegajosa es el efectivo (`×1.2`, no el crudo) y, pasado el
+    /// intervalo con `min_price_delta: 0.0`, la reselección cambia al modelo
+    /// ahora más barato en términos efectivos.
+    #[tokio::test]
+    async fn paid_reselection_uses_effective_blend() {
+        let _guard = blacklist_gauge_guard();
+        let yaml = format!(
+            r#"
+route:
+  - name: paid-unit
+    backend:
+      - kind: openrouter_paid
+        cost_markup: 0.20
+        profile: code
+        base_url: "{PAID_BASE}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          allow: ["acme/flash-*"]
+          reselect_interval_ms: 50
+          min_price_delta: 0.0
+"#
+        );
+        let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+        let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+        registry
+            .catalog(PAID_BASE)
+            .expect("caché del backend de pago")
+            .seed(vec![
+                paid_entry("acme/flash-a", "1.0", "1.0", 200_000),
+                paid_entry("acme/flash-b", "1.1", "1.1", 200_000),
+            ]);
+
+        let first = registry.expand(0, 0, None).await;
+        assert_eq!(first[0], "acme/flash-a", "el más barato (crudo y efectivo)");
+        let stored = registry
+            .paid_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(0, 0))
+            .cloned()
+            .expect("selección pegajosa tras la primera expansión");
+        assert!(
+            (stored.blend - 1.2).abs() < 1e-12,
+            "el blend guardado es el efectivo 1.0 × 1.2 = 1.2, no el crudo; obtenido {}",
+            stored.blend
+        );
+
+        // Refresco: `b` pasa a crudo 0.9 (efectivo 1.08 < 1.2 de `a`).
+        registry
+            .catalog(PAID_BASE)
+            .expect("caché del backend de pago")
+            .seed(vec![
+                paid_entry("acme/flash-a", "1.0", "1.0", 200_000),
+                paid_entry("acme/flash-b", "0.9", "0.9", 200_000),
+            ]);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        let second = registry.expand(0, 0, None).await;
+        assert_eq!(
+            second[0], "acme/flash-b",
+            "pasado el intervalo y con min_price_delta 0, releva el más barato efectivo"
+        );
+        let stored = registry
+            .paid_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(0, 0))
+            .cloned()
+            .expect("selección pegajosa tras la reselección");
+        assert!(
+            (stored.blend - 1.08).abs() < 1e-9,
+            "el nuevo blend guardado es el efectivo 0.9 × 1.2 = 1.08; obtenido {}",
+            stored.blend
         );
     }
 

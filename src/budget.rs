@@ -857,6 +857,7 @@ mod tests {
             name: "code".to_owned(),
             backend: vec![Backend {
                 kind,
+                cost_markup: None,
                 base_url: "http://localhost:11434/v1".to_owned(),
                 model: Some("qwen2.5:7b-instruct".to_owned()),
                 api_key_env: None,

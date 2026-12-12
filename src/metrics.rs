@@ -1111,6 +1111,7 @@ mod tests {
                 name: route_name.to_owned(),
                 backend: vec![Backend {
                     kind: crate::config::BackendKind::Static,
+                    cost_markup: None,
                     base_url: "http://127.0.0.1:1/v1".to_owned(),
                     model: Some("m".to_owned()),
                     api_key_env: None,
@@ -1409,6 +1410,7 @@ mod tests {
                 name: "discovery-metrics".to_owned(),
                 backend: vec![Backend {
                     kind: crate::config::BackendKind::OpenrouterFree,
+                    cost_markup: None,
                     base_url: base_url.to_owned(),
                     model: None,
                     api_key_env: Some("OPENROUTER_API_KEY".to_owned()),

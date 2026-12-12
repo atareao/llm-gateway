@@ -27,6 +27,10 @@ pub const DEFAULT_RESELECT_INTERVAL_MS: u64 = 4 * 60 * 60 * 1_000;
 /// Mejora relativa por defecto exigida para cambiar de modelo de pago (20 %).
 pub const DEFAULT_MIN_PRICE_DELTA: f64 = 0.20;
 
+/// Sobrecoste efectivo por defecto de los backends OpenRouter (20 %), aplicado
+/// solo a la comparación de coste en selección/routing.
+pub const DEFAULT_OPENROUTER_COST_MARKUP: f64 = 0.20;
+
 /// Tope por defecto del cuerpo de la petición (32 MiB).
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
@@ -397,6 +401,12 @@ pub struct Backend {
     /// las configuraciones existentes que no declaran `kind`).
     #[serde(default)]
     pub kind: BackendKind,
+    /// Sobrecoste efectivo del proveedor aplicado solo a la comparación de
+    /// coste en selección/routing (p. ej. 0.20 = +20 %). `None` ⇒ defecto por
+    /// `kind` (ver [`BackendKind::default_cost_markup`]); `Some(0.0)` explícito
+    /// desactiva el defecto.
+    #[serde(default)]
+    pub cost_markup: Option<f64>,
     /// URL base de la API compatible con OpenAI (sin `/chat/completions`).
     pub base_url: String,
     /// Modelo real que entiende este backend. Requerido para `kind: static`;
@@ -443,6 +453,14 @@ impl BackendKind {
             Self::OpenrouterFree => "openrouter_free",
             Self::OpenrouterPaid => "openrouter_paid",
             Self::CheaperInference => "cheaperinference",
+        }
+    }
+
+    /// Markup de coste por defecto de este tipo de backend.
+    pub const fn default_cost_markup(self) -> f64 {
+        match self {
+            Self::OpenrouterFree | Self::OpenrouterPaid => DEFAULT_OPENROUTER_COST_MARKUP,
+            Self::Static | Self::CheaperInference => 0.0,
         }
     }
 }
@@ -601,6 +619,13 @@ impl Backend {
         self.kind == BackendKind::OpenrouterFree
     }
 
+    /// Markup de coste efectivo: el explícito si está presente (incluido
+    /// `0.0`), o el defecto por `kind` en caso contrario.
+    pub fn effective_cost_markup(&self) -> f64 {
+        self.cost_markup
+            .unwrap_or_else(|| self.kind.default_cost_markup())
+    }
+
     /// Perfil efectivo del backend dinámico (por defecto [`Profile::Code`]).
     pub fn profile(&self) -> Profile {
         self.profile.unwrap_or_default()
@@ -715,6 +740,16 @@ fn validate(config: &GatewayConfig) -> Result<()> {
             bail!("config: la ruta '{}' no tiene backends", route.name);
         }
         for backend in &route.backend {
+            if let Some(cost_markup) = backend.cost_markup
+                && (!cost_markup.is_finite() || !(0.0..=10.0).contains(&cost_markup))
+            {
+                bail!(
+                    "config: la ruta '{}' backend '{}' tiene cost_markup = {}; debe ser un número finito entre 0 y 10 (inclusive)",
+                    route.name,
+                    backend.label(),
+                    cost_markup
+                );
+            }
             match backend.kind {
                 BackendKind::Static => {
                     if backend.model.as_deref().is_none_or(str::is_empty) {
@@ -1506,6 +1541,151 @@ route:
         assert!(
             err.to_string().contains("base_url"),
             "el error debe nombrar el campo ausente: {err}"
+        );
+    }
+
+    /// Backend único del `kind` dado, con líneas extra a nivel de backend
+    /// (indentadas a 8 espacios, cada una terminada en `\n`).
+    fn backend_yaml(kind: &str, extra_lines: &str) -> String {
+        format!(
+            r#"
+route:
+  - name: mech-code
+    backend:
+      - kind: {kind}
+        base_url: "{SHARED_BASE_URL}"
+        api_key_env: "OPENROUTER_API_KEY"
+{extra_lines}"#
+        )
+    }
+
+    /// Scenario: `openrouter_paid` sin `cost_markup` ⇒ markup efectivo 0.20.
+    #[test]
+    fn openrouter_paid_without_cost_markup_defaults_to_20_percent() {
+        let file = write_temp(&backend_yaml("openrouter_paid", ""));
+
+        let config = load(file.path()).expect("el backend de pago debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(
+            backend.cost_markup, None,
+            "sin clave en config el campo queda ausente (Option)"
+        );
+        assert_eq!(backend.effective_cost_markup(), 0.20);
+    }
+
+    /// Scenario: `openrouter_free` sin `cost_markup` ⇒ markup efectivo 0.20.
+    #[test]
+    fn openrouter_free_without_cost_markup_defaults_to_20_percent() {
+        let file = write_temp(&backend_yaml("openrouter_free", ""));
+
+        let config = load(file.path()).expect("el backend free de OpenRouter debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.kind, BackendKind::OpenrouterFree);
+        assert_eq!(
+            backend.cost_markup, None,
+            "sin clave en config el campo queda ausente (Option)"
+        );
+        assert_eq!(backend.effective_cost_markup(), 0.20);
+    }
+
+    /// Scenario: `cheaperinference` sin `cost_markup` ⇒ markup efectivo 0.0.
+    #[test]
+    fn cheaperinference_defaults_to_zero_markup() {
+        let file = write_temp(&backend_yaml("cheaperinference", ""));
+
+        let config = load(file.path()).expect("el backend cheaperinference debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.kind, BackendKind::CheaperInference);
+        assert_eq!(backend.cost_markup, None);
+        assert_eq!(backend.effective_cost_markup(), 0.0);
+    }
+
+    /// Scenario: `static` sin `cost_markup` ⇒ markup efectivo 0.0.
+    #[test]
+    fn static_defaults_to_zero_markup() {
+        let file = write_temp(&backend_yaml("static", "        model: \"acme/flash\"\n"));
+
+        let config = load(file.path()).expect("el backend estático debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.kind, BackendKind::Static);
+        assert_eq!(backend.cost_markup, None);
+        assert_eq!(backend.effective_cost_markup(), 0.0);
+    }
+
+    /// Scenario: un `cost_markup` explícito gana sobre el default del kind,
+    /// incluido el `0.0` explícito (no se confunde con la ausencia).
+    #[test]
+    fn explicit_cost_markup_overrides_kind_default() {
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: 0.35\n",
+        ));
+        let config = load(file.path()).expect("con cost_markup 0.35 debe cargar");
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.cost_markup, Some(0.35));
+        assert_eq!(backend.effective_cost_markup(), 0.35);
+
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: 0.0\n",
+        ));
+        let config = load(file.path()).expect("con cost_markup 0.0 debe cargar");
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.cost_markup, Some(0.0), "el 0.0 explícito es Some");
+        assert_eq!(
+            backend.effective_cost_markup(),
+            0.0,
+            "el 0.0 explícito anula el default de OpenRouter"
+        );
+    }
+
+    /// Scenario: `cost_markup` negativo es error de configuración.
+    #[test]
+    fn negative_cost_markup_is_rejected() {
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: -0.1\n",
+        ));
+
+        let err = load(file.path()).expect_err("un cost_markup negativo debe ser rechazado");
+        let message = err.to_string();
+
+        assert!(
+            message.contains("cost_markup"),
+            "el mensaje debe nombrar el campo: {message}"
+        );
+    }
+
+    /// Scenario: `cost_markup` no finito (NaN/inf) es error de configuración.
+    #[test]
+    fn non_finite_cost_markup_is_rejected() {
+        for value in [".inf", "-.inf", ".nan"] {
+            let file = write_temp(&backend_yaml(
+                "openrouter_paid",
+                &format!("        cost_markup: {value}\n"),
+            ));
+
+            load(file.path()).expect_err("un cost_markup no finito debe ser rechazado");
+        }
+    }
+
+    /// Scenario: `cost_markup` excesivamente grande es error de configuración.
+    #[test]
+    fn huge_cost_markup_is_rejected() {
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: 100.0\n",
+        ));
+
+        let err = load(file.path()).expect_err("un cost_markup > 10 debe ser rechazado");
+        let message = err.to_string();
+        assert!(
+            message.contains("cost_markup"),
+            "el mensaje debe nombrar el campo: {message}"
         );
     }
 

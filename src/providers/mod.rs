@@ -193,15 +193,19 @@ pub struct ArbitrationCandidate {
     pub config_order: usize,
     /// `false` si un gate (p. ej. cuota free cerrada) lo excluye.
     pub available: bool,
+    /// Markup de coste efectivo del backend de origen (solo arbitraje).
+    pub cost_markup: f64,
 }
 
 impl ArbitrationCandidate {
     /// Precio de comparación del arbitraje: el `blend` del ledger,
     /// `0.75·pin + 0.25·pout` (las mismas ponderaciones de
-    /// `classify::blend_price` y de los eventos `gateway_catalog`).
+    /// `classify::blend_price` y de los eventos `gateway_catalog`), escalado
+    /// por `(1 + cost_markup)` del backend de origen.
     fn blend(&self) -> f64 {
-        crate::classify::PROMPT_WEIGHT * self.input_price_per_m
-            + crate::classify::COMPLETION_WEIGHT * self.output_price_per_m
+        (crate::classify::PROMPT_WEIGHT * self.input_price_per_m
+            + crate::classify::COMPLETION_WEIGHT * self.output_price_per_m)
+            * (1.0 + self.cost_markup)
     }
 }
 
@@ -284,4 +288,99 @@ pub fn arbitrate(
             .then_with(|| a.config_order.cmp(&b.config_order))
     });
     available
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArbitrationCandidate, arbitrate};
+
+    /// Candidato de pago con `pin == pout == precio` (blend crudo = precio),
+    /// mismo grupo canónico y disponibilidad plena.
+    fn paid_candidate(
+        provider: &'static str,
+        model_id: &str,
+        precio: f64,
+        cost_markup: f64,
+        config_order: usize,
+    ) -> ArbitrationCandidate {
+        ArbitrationCandidate {
+            canonical: "shared/model".to_owned(),
+            provider,
+            model_id: model_id.to_owned(),
+            is_free: false,
+            input_price_per_m: precio,
+            output_price_per_m: precio,
+            config_order,
+            available: true,
+            cost_markup,
+        }
+    }
+
+    /// Scenario: mismo grupo canónico; OpenRouter crudo 1.0 con markup 0.20
+    /// (efectivo 1.2) pierde frente a CheaperInference crudo 1.1 sin markup
+    /// (efectivo 1.1).
+    #[test]
+    fn arbitration_prefers_cheaper_effective_cost_across_providers() {
+        let openrouter = paid_candidate("openrouter", "vendor/shared-model", 1.0, 0.20, 0);
+        let cheaper = paid_candidate("cheaperinference", "shared-model", 1.1, 0.0, 1);
+        assert!(
+            (openrouter.blend() - 1.2).abs() < 1e-12,
+            "blend efectivo OpenRouter: crudo 1.0 × 1.2 = 1.2; obtenido {}",
+            openrouter.blend()
+        );
+        assert!(
+            (cheaper.blend() - 1.1).abs() < 1e-9,
+            "blend efectivo CheaperInference: crudo 1.1 × 1.0; obtenido {}",
+            cheaper.blend()
+        );
+
+        let arbitrated = arbitrate(vec![openrouter, cheaper], &[]);
+
+        assert_eq!(
+            arbitrated[0].provider, "cheaperinference",
+            "1.1 sin markup (1.1) gana a 1.0 con +20% (1.2) en el mismo grupo"
+        );
+        assert_eq!(arbitrated[0].model_id, "shared-model");
+        assert_eq!(arbitrated[1].provider, "openrouter");
+    }
+
+    /// Scenario: con markup 0 en ambos, el arbitraje ordena por blend crudo
+    /// como hasta ahora, aunque el candidato caro entre primero.
+    #[test]
+    fn arbitration_with_zero_markup_keeps_raw_order() {
+        let cheaper = paid_candidate("cheaperinference", "shared-model", 1.1, 0.0, 1);
+        let openrouter = paid_candidate("openrouter", "vendor/shared-model", 1.0, 0.0, 0);
+
+        let arbitrated = arbitrate(vec![cheaper, openrouter], &[]);
+
+        assert_eq!(
+            arbitrated[0].provider, "openrouter",
+            "sin markup manda el blend crudo: 1.0 < 1.1"
+        );
+        assert_eq!(arbitrated[0].model_id, "vendor/shared-model");
+    }
+
+    /// Scenario: mismo blend crudo; el markup mayor empeora el efectivo y
+    /// pierde frente al de markup 0.0.
+    #[test]
+    fn arbitration_equal_raw_prefers_zero_markup() {
+        let openrouter = paid_candidate("openrouter", "vendor/shared-model", 1.0, 0.20, 0);
+        let cheaper = paid_candidate("cheaperinference", "shared-model", 1.0, 0.0, 1);
+
+        assert!(
+            (openrouter.blend() - 1.2).abs() < 1e-12,
+            "OpenRouter: 1.0 × 1.2 = 1.2"
+        );
+        assert!(
+            (cheaper.blend() - 1.0).abs() < 1e-12,
+            "CheaperInference: 1.0 × 1.0 = 1.0"
+        );
+
+        let arbitrated = arbitrate(vec![openrouter, cheaper], &[]);
+
+        assert_eq!(
+            arbitrated[0].provider, "cheaperinference",
+            "mismo crudo 1.0: gana el de markup 0.0 (efectivo 1.0 < 1.2)"
+        );
+    }
 }
