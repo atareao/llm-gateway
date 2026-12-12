@@ -1,6 +1,6 @@
 //! Carga y validación de la configuración de rutas del gateway (YAML).
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -27,8 +27,112 @@ pub const DEFAULT_RESELECT_INTERVAL_MS: u64 = 4 * 60 * 60 * 1_000;
 /// Mejora relativa por defecto exigida para cambiar de modelo de pago (20 %).
 pub const DEFAULT_MIN_PRICE_DELTA: f64 = 0.20;
 
+/// Sobrecoste efectivo por defecto de los backends OpenRouter (20 %), aplicado
+/// solo a la comparación de coste en selección/routing.
+pub const DEFAULT_OPENROUTER_COST_MARKUP: f64 = 0.20;
+
 /// Tope por defecto del cuerpo de la petición (32 MiB).
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+/// Contexto mínimo por defecto de los criterios de elegibilidad (128 k tokens).
+pub const DEFAULT_ELIGIBILITY_MIN_CONTEXT: u32 = 128_000;
+
+/// Proveedores con tier free conocidos por el gate dinámico: los únicos
+/// nombres válidos en `free_gate.free_priority`.
+pub const FREE_GATE_PROVIDERS: &[&str] = &["openrouter", "cheaperinference"];
+
+/// Valor por defecto de `free_gate.eligibility.capabilities` (`[tool_use]`):
+/// preserva el comportamiento previo (free y paid exigían tool-calling) y el
+/// `text` queda implícito según la spec.
+fn default_capabilities() -> Vec<Capability> {
+    vec![Capability::ToolUse]
+}
+
+/// Valor por defecto de `eligibility.min_context`
+/// ([`DEFAULT_ELIGIBILITY_MIN_CONTEXT`]).
+fn default_eligibility_min_context() -> u32 {
+    DEFAULT_ELIGIBILITY_MIN_CONTEXT
+}
+
+/// Capacidad declarable de un modelo en los criterios de elegibilidad.
+///
+/// `text` es implícito: todo candidato del catálogo de chat es de texto, y
+/// declararlo solo tiene efecto documental (excluye `speech`/`transcription`
+/// por construcción del catálogo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Modelo de texto (implícito; excluye speech/transcription).
+    Text,
+    /// Llamadas a herramientas (`tools`+`tool_choice` en OpenRouter;
+    /// `tool-use` en CheaperInference).
+    ToolUse,
+    /// Streaming SSE.
+    Streaming,
+    /// Salida estructurada (JSON schema).
+    StructuredOutput,
+    /// Razonamiento explícito.
+    Reasoning,
+}
+
+impl Capability {
+    /// Etiqueta estable de la capacidad, para métricas y errores.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::ToolUse => "tool_use",
+            Self::Streaming => "streaming",
+            Self::StructuredOutput => "structured_output",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
+/// Criterios de elegibilidad (change `add-dynamic-free-gate`): filtros de
+/// exclusión aplicables a **todos** los candidatos (free y paid, de todos los
+/// proveedores dinámicos).
+///
+/// Se declaran a nivel global (`free_gate.eligibility`) con override por
+/// backend (`discovery.eligibility`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eligibility {
+    /// Capacidades que el modelo SHALL declarar todas. `text` es implícito.
+    #[serde(default = "default_capabilities")]
+    pub capabilities: Vec<Capability>,
+    /// Contexto mínimo (en tokens) declarado por el modelo.
+    #[serde(default = "default_eligibility_min_context")]
+    pub min_context: u32,
+    /// Excluir ids inestables (`*-alpha`, `*-beta`, `*-preview`,
+    /// `*-experimental`). Por defecto `false`.
+    #[serde(default)]
+    pub exclude_unstable: bool,
+}
+
+impl Default for Eligibility {
+    fn default() -> Self {
+        Self {
+            capabilities: default_capabilities(),
+            min_context: default_eligibility_min_context(),
+            exclude_unstable: false,
+        }
+    }
+}
+
+/// Bloque del gate free dinámico: prioridad explícita de proveedores free y
+/// criterios de elegibilidad globales. Ausente en el YAML ⇒ defaults
+/// ([`FreeGate::default`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FreeGate {
+    /// Lista ordenada de proveedores del tier free: fija el orden de consumo
+    /// del free, independiente del orden de los backends en la ruta. Un
+    /// proveedor de la lista sin backend en la ruta se ignora. Vacía ⇒ sin
+    /// reordenación por proveedor (empata el orden de config).
+    #[serde(default)]
+    pub free_priority: Vec<String>,
+    /// Criterios de elegibilidad globales.
+    #[serde(default)]
+    pub eligibility: Eligibility,
+}
 
 /// Configuración completa del gateway.
 #[derive(Debug, Deserialize)]
@@ -50,6 +154,11 @@ pub struct GatewayConfig {
     /// Notificaciones de escritorio y eventos notificables; ausente ⇒
     /// defaults (canal activo, todos los eventos activos).
     pub notificaciones: Option<Notificaciones>,
+    /// Gate free dinámico (change `add-dynamic-free-gate`): prioridad de
+    /// proveedores free y criterios de elegibilidad globales. Ausente ⇒
+    /// defaults.
+    #[serde(default)]
+    pub free_gate: FreeGate,
 }
 
 /// Límites del gateway.
@@ -292,6 +401,12 @@ pub struct Backend {
     /// las configuraciones existentes que no declaran `kind`).
     #[serde(default)]
     pub kind: BackendKind,
+    /// Sobrecoste efectivo del proveedor aplicado solo a la comparación de
+    /// coste en selección/routing (p. ej. 0.20 = +20 %). `None` ⇒ defecto por
+    /// `kind` (ver [`BackendKind::default_cost_markup`]); `Some(0.0)` explícito
+    /// desactiva el defecto.
+    #[serde(default)]
+    pub cost_markup: Option<f64>,
     /// URL base de la API compatible con OpenAI (sin `/chat/completions`).
     pub base_url: String,
     /// Modelo real que entiende este backend. Requerido para `kind: static`;
@@ -338,6 +453,14 @@ impl BackendKind {
             Self::OpenrouterFree => "openrouter_free",
             Self::OpenrouterPaid => "openrouter_paid",
             Self::CheaperInference => "cheaperinference",
+        }
+    }
+
+    /// Markup de coste por defecto de este tipo de backend.
+    pub const fn default_cost_markup(self) -> f64 {
+        match self {
+            Self::OpenrouterFree | Self::OpenrouterPaid => DEFAULT_OPENROUTER_COST_MARKUP,
+            Self::Static | Self::CheaperInference => 0.0,
         }
     }
 }
@@ -406,6 +529,9 @@ pub struct Discovery {
     #[serde(default = "default_blacklist_cooldown_ms")]
     pub blacklist_cooldown_ms: u64,
     /// Contexto mínimo (en tokens) exigido a los modelos elegibles.
+    ///
+    /// Knob legacy: se ignora si el backend declara `discovery.eligibility`
+    /// (el mínimo efectivo es entonces `discovery.eligibility.min_context`).
     pub min_context: Option<u32>,
     /// Reclasificaciones manuales por perfil (opcional).
     #[serde(default)]
@@ -437,6 +563,10 @@ pub struct Discovery {
     /// recupera el reparto de carga round-robin.
     #[serde(default)]
     pub rotation: bool,
+    /// Override por backend de los criterios de elegibilidad globales
+    /// (`free_gate.eligibility`). Ausente ⇒ se aplican los globales.
+    #[serde(default)]
+    pub eligibility: Option<Eligibility>,
 }
 
 /// Reclasificaciones manuales aplicadas a la heurística de clasificación.
@@ -487,6 +617,13 @@ impl Backend {
     /// abren el gate global de cuota diaria.
     pub fn is_free_tier(&self) -> bool {
         self.kind == BackendKind::OpenrouterFree
+    }
+
+    /// Markup de coste efectivo: el explícito si está presente (incluido
+    /// `0.0`), o el defecto por `kind` en caso contrario.
+    pub fn effective_cost_markup(&self) -> f64 {
+        self.cost_markup
+            .unwrap_or_else(|| self.kind.default_cost_markup())
     }
 
     /// Perfil efectivo del backend dinámico (por defecto [`Profile::Code`]).
@@ -584,6 +721,8 @@ fn validate(config: &GatewayConfig) -> Result<()> {
         );
     }
 
+    validate_free_gate(&config.free_gate)?;
+
     // D2: un slug cualificado (`<proveedor>:<slug>`) solo puede declararse en
     // una entrada de `model_aliases`.
     if let Some(aliases) = &config.model_aliases {
@@ -601,6 +740,16 @@ fn validate(config: &GatewayConfig) -> Result<()> {
             bail!("config: la ruta '{}' no tiene backends", route.name);
         }
         for backend in &route.backend {
+            if let Some(cost_markup) = backend.cost_markup
+                && (!cost_markup.is_finite() || !(0.0..=10.0).contains(&cost_markup))
+            {
+                bail!(
+                    "config: la ruta '{}' backend '{}' tiene cost_markup = {}; debe ser un número finito entre 0 y 10 (inclusive)",
+                    route.name,
+                    backend.label(),
+                    cost_markup
+                );
+            }
             match backend.kind {
                 BackendKind::Static => {
                     if backend.model.as_deref().is_none_or(str::is_empty) {
@@ -664,6 +813,29 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                                 backend.label()
                             );
                         }
+                        if let Some(eligibility) = &discovery.eligibility {
+                            validate_eligibility(eligibility, "discovery.eligibility").map_err(
+                                |err| {
+                                    anyhow::anyhow!(
+                                        "config: la ruta '{}' backend '{}': {err}",
+                                        route.name,
+                                        backend.label()
+                                    )
+                                },
+                            )?;
+                            // Knob legacy: con override de elegibilidad el
+                            // mínimo efectivo es el del override
+                            // (`resolve_criteria`) y `discovery.min_context`
+                            // se ignora. Aviso en la carga para que la mezcla
+                            // de mecanismos no pase inadvertida.
+                            if discovery.min_context.is_some() {
+                                tracing::warn!(
+                                    route = %route.name,
+                                    backend = %backend.label(),
+                                    "discovery.eligibility presente: el knob legacy discovery.min_context se ignora (usa discovery.eligibility.min_context)"
+                                );
+                            }
+                        }
                     }
 
                     let effective_ttl = backend
@@ -719,6 +891,40 @@ fn validate(config: &GatewayConfig) -> Result<()> {
         validate_otlp(otlp)?;
     }
 
+    Ok(())
+}
+
+/// Valida el bloque `free_gate`: los proveedores de `free_priority` deben ser
+/// conocidos ([`FREE_GATE_PROVIDERS`], sin duplicados) y los criterios de
+/// elegibilidad (globales y overrides por backend) deben tener `min_context`
+/// mayor que 0.
+fn validate_free_gate(free_gate: &FreeGate) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for provider in &free_gate.free_priority {
+        let name = provider.trim();
+        if !FREE_GATE_PROVIDERS.contains(&name) {
+            bail!(
+                "config: free_gate.free_priority contiene el proveedor desconocido '{name}'; válidos: {}",
+                FREE_GATE_PROVIDERS.join(", ")
+            );
+        }
+        if !seen.insert(name) {
+            bail!(
+                "config: free_gate.free_priority declara '{name}' más de una vez; la prioridad debe ser una lista sin duplicados"
+            );
+        }
+    }
+    validate_eligibility(&free_gate.eligibility, "free_gate.eligibility")
+        .map_err(|err| anyhow::anyhow!("config: {err}"))?;
+    Ok(())
+}
+
+/// Valida unos criterios de elegibilidad: `min_context` mayor que 0. El
+/// mensaje no lleva prefijo: cada llamante añade el suyo.
+fn validate_eligibility(eligibility: &Eligibility, origin: &str) -> Result<()> {
+    if eligibility.min_context == 0 {
+        bail!("{origin}.min_context = 0; debe ser mayor que 0");
+    }
     Ok(())
 }
 
@@ -819,9 +1025,9 @@ mod tests {
     use std::io::Write;
 
     use super::{
-        BackendKind, DEFAULT_BLACKLIST_COOLDOWN_MS, DEFAULT_MIN_PRICE_DELTA,
-        DEFAULT_QUOTA_POLL_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_RESELECT_INTERVAL_MS,
-        Notificaciones, OnExceed, Profile, load,
+        BackendKind, Capability, DEFAULT_BLACKLIST_COOLDOWN_MS, DEFAULT_ELIGIBILITY_MIN_CONTEXT,
+        DEFAULT_MIN_PRICE_DELTA, DEFAULT_QUOTA_POLL_INTERVAL_MS, DEFAULT_REFRESH_INTERVAL_MS,
+        DEFAULT_RESELECT_INTERVAL_MS, Notificaciones, OnExceed, Profile, load,
     };
 
     fn write_temp(contents: &str) -> tempfile::NamedTempFile {
@@ -1338,6 +1544,151 @@ route:
         );
     }
 
+    /// Backend único del `kind` dado, con líneas extra a nivel de backend
+    /// (indentadas a 8 espacios, cada una terminada en `\n`).
+    fn backend_yaml(kind: &str, extra_lines: &str) -> String {
+        format!(
+            r#"
+route:
+  - name: mech-code
+    backend:
+      - kind: {kind}
+        base_url: "{SHARED_BASE_URL}"
+        api_key_env: "OPENROUTER_API_KEY"
+{extra_lines}"#
+        )
+    }
+
+    /// Scenario: `openrouter_paid` sin `cost_markup` ⇒ markup efectivo 0.20.
+    #[test]
+    fn openrouter_paid_without_cost_markup_defaults_to_20_percent() {
+        let file = write_temp(&backend_yaml("openrouter_paid", ""));
+
+        let config = load(file.path()).expect("el backend de pago debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(
+            backend.cost_markup, None,
+            "sin clave en config el campo queda ausente (Option)"
+        );
+        assert_eq!(backend.effective_cost_markup(), 0.20);
+    }
+
+    /// Scenario: `openrouter_free` sin `cost_markup` ⇒ markup efectivo 0.20.
+    #[test]
+    fn openrouter_free_without_cost_markup_defaults_to_20_percent() {
+        let file = write_temp(&backend_yaml("openrouter_free", ""));
+
+        let config = load(file.path()).expect("el backend free de OpenRouter debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.kind, BackendKind::OpenrouterFree);
+        assert_eq!(
+            backend.cost_markup, None,
+            "sin clave en config el campo queda ausente (Option)"
+        );
+        assert_eq!(backend.effective_cost_markup(), 0.20);
+    }
+
+    /// Scenario: `cheaperinference` sin `cost_markup` ⇒ markup efectivo 0.0.
+    #[test]
+    fn cheaperinference_defaults_to_zero_markup() {
+        let file = write_temp(&backend_yaml("cheaperinference", ""));
+
+        let config = load(file.path()).expect("el backend cheaperinference debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.kind, BackendKind::CheaperInference);
+        assert_eq!(backend.cost_markup, None);
+        assert_eq!(backend.effective_cost_markup(), 0.0);
+    }
+
+    /// Scenario: `static` sin `cost_markup` ⇒ markup efectivo 0.0.
+    #[test]
+    fn static_defaults_to_zero_markup() {
+        let file = write_temp(&backend_yaml("static", "        model: \"acme/flash\"\n"));
+
+        let config = load(file.path()).expect("el backend estático debe cargar");
+
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.kind, BackendKind::Static);
+        assert_eq!(backend.cost_markup, None);
+        assert_eq!(backend.effective_cost_markup(), 0.0);
+    }
+
+    /// Scenario: un `cost_markup` explícito gana sobre el default del kind,
+    /// incluido el `0.0` explícito (no se confunde con la ausencia).
+    #[test]
+    fn explicit_cost_markup_overrides_kind_default() {
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: 0.35\n",
+        ));
+        let config = load(file.path()).expect("con cost_markup 0.35 debe cargar");
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.cost_markup, Some(0.35));
+        assert_eq!(backend.effective_cost_markup(), 0.35);
+
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: 0.0\n",
+        ));
+        let config = load(file.path()).expect("con cost_markup 0.0 debe cargar");
+        let backend = &config.route[0].backend[0];
+        assert_eq!(backend.cost_markup, Some(0.0), "el 0.0 explícito es Some");
+        assert_eq!(
+            backend.effective_cost_markup(),
+            0.0,
+            "el 0.0 explícito anula el default de OpenRouter"
+        );
+    }
+
+    /// Scenario: `cost_markup` negativo es error de configuración.
+    #[test]
+    fn negative_cost_markup_is_rejected() {
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: -0.1\n",
+        ));
+
+        let err = load(file.path()).expect_err("un cost_markup negativo debe ser rechazado");
+        let message = err.to_string();
+
+        assert!(
+            message.contains("cost_markup"),
+            "el mensaje debe nombrar el campo: {message}"
+        );
+    }
+
+    /// Scenario: `cost_markup` no finito (NaN/inf) es error de configuración.
+    #[test]
+    fn non_finite_cost_markup_is_rejected() {
+        for value in [".inf", "-.inf", ".nan"] {
+            let file = write_temp(&backend_yaml(
+                "openrouter_paid",
+                &format!("        cost_markup: {value}\n"),
+            ));
+
+            load(file.path()).expect_err("un cost_markup no finito debe ser rechazado");
+        }
+    }
+
+    /// Scenario: `cost_markup` excesivamente grande es error de configuración.
+    #[test]
+    fn huge_cost_markup_is_rejected() {
+        let file = write_temp(&backend_yaml(
+            "openrouter_paid",
+            "        cost_markup: 100.0\n",
+        ));
+
+        let err = load(file.path()).expect_err("un cost_markup > 10 debe ser rechazado");
+        let message = err.to_string();
+        assert!(
+            message.contains("cost_markup"),
+            "el mensaje debe nombrar el campo: {message}"
+        );
+    }
+
     /// Scenario 5.2: defaults de `allow`, `reselect_interval_ms` y `min_price_delta`.
     #[test]
     fn paid_discovery_defaults_are_applied() {
@@ -1611,6 +1962,128 @@ route:
         assert!(notificaciones.eventos.lifecycle);
         assert!(notificaciones.eventos.provider_change);
         assert!(notificaciones.eventos.tier_change);
+    }
+
+    /// YAML con un bloque `free_gate` dado y una ruta dinámica mínima.
+    fn free_gate_yaml(free_gate: &str) -> String {
+        format!(
+            r#"
+{free_gate}
+route:
+  - name: free-gate
+    backend:
+      - kind: openrouter_free
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery: {{}}
+"#
+        )
+    }
+
+    /// Scenario: `free_gate` ausente toma los defaults (sin prioridad,
+    /// criterios por defecto con min_context 128k).
+    #[test]
+    fn free_gate_absent_takes_defaults() {
+        let file = write_temp(&free_gate_yaml(""));
+
+        let config = load(file.path()).expect("sin bloque free_gate debe cargar");
+
+        assert!(
+            config.free_gate.free_priority.is_empty(),
+            "sin free_priority declarada la lista es vacía"
+        );
+        assert_eq!(
+            config.free_gate.eligibility.min_context, DEFAULT_ELIGIBILITY_MIN_CONTEXT,
+            "min_context por defecto 128000"
+        );
+        assert_eq!(
+            config.free_gate.eligibility.capabilities,
+            vec![Capability::ToolUse],
+            "capabilities por defecto: tool_use (comportamiento previo)"
+        );
+        assert!(!config.free_gate.eligibility.exclude_unstable);
+    }
+
+    /// Scenario: `free_priority` válida se conserva en el orden declarado.
+    #[test]
+    fn free_gate_free_priority_parses_in_order() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  free_priority:\n    - \"openrouter\"\n    - \"cheaperinference\"",
+        ));
+
+        let config = load(file.path()).expect("free_priority válida debe cargar");
+
+        assert_eq!(
+            config.free_gate.free_priority,
+            vec!["openrouter".to_owned(), "cheaperinference".to_owned()],
+            "el orden declarado se conserva"
+        );
+    }
+
+    /// Scenario: proveedor desconocido en `free_priority` se rechaza.
+    #[test]
+    fn free_gate_rejects_unknown_free_priority_provider() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  free_priority:\n    - \"acme\"",
+        ));
+
+        let err = load(file.path()).expect_err("proveedor desconocido debe fallar");
+        assert!(
+            err.to_string().contains("free_priority"),
+            "el error debe señalar free_priority: {err}"
+        );
+    }
+
+    /// Scenario: `free_priority` con duplicados se rechaza.
+    #[test]
+    fn free_gate_rejects_duplicated_free_priority_provider() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  free_priority:\n    - \"openrouter\"\n    - \"openrouter\"",
+        ));
+
+        let err = load(file.path()).expect_err("duplicado debe fallar");
+        assert!(
+            err.to_string().contains("openrouter"),
+            "el error debe señalar el duplicado: {err}"
+        );
+    }
+
+    /// Scenario: `free_gate.eligibility.min_context: 0` se rechaza.
+    #[test]
+    fn free_gate_rejects_zero_min_context() {
+        let file = write_temp(&free_gate_yaml(
+            "free_gate:\n  eligibility:\n    min_context: 0",
+        ));
+
+        let err = load(file.path()).expect_err("min_context 0 debe fallar");
+        assert!(
+            err.to_string().contains("min_context"),
+            "el error debe señalar min_context: {err}"
+        );
+    }
+
+    /// Scenario: override por backend con `min_context: 0` se rechaza.
+    #[test]
+    fn free_gate_rejects_zero_min_context_override() {
+        let file = write_temp(
+            r#"
+route:
+  - name: free-gate
+    backend:
+      - kind: openrouter_free
+        base_url: "https://openrouter.ai/api/v1"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          eligibility:
+            min_context: 0
+"#,
+        );
+
+        let err = load(file.path()).expect_err("override con min_context 0 debe fallar");
+        assert!(
+            err.to_string().contains("min_context"),
+            "el error debe señalar min_context: {err}"
+        );
     }
 }
 

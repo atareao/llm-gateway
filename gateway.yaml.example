@@ -37,8 +37,10 @@ route:
   # failover, selección pegajosa y blacklist. Por defecto mantiene el mismo
   # modelo entre peticiones mientras siga elegible; `discovery.rotation: true`
   # recupera el round-robin. El `model` se ignora en los backends
-  # dinámicos. Cuando la cuota diaria free se agota (gate global), la ruta salta
-  # el tier free y sirve desde el backend `kind: openrouter_paid`, que comparte
+  # dinámicos. Cuando la cuota diaria free se agota (gate por proveedor), la
+  # ruta salta el tier free de ese proveedor —y consume el free del siguiente
+  # proveedor de `free_gate.free_priority`, si hay— antes de servir desde el
+  # backend `kind: openrouter_paid`, que comparte
   # el catálogo y elige el modelo **más barato** de la lista curada
   # `discovery.allow` (sin rotación y con selección pegajosa: el modelo no
   # cambia a cada refresco del catálogo). El `static` final es el último recurso.
@@ -53,6 +55,15 @@ route:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: 60000
           min_context: 32768
+          # Override COMPLETO de los criterios globales (free_gate.eligibility)
+          # para este backend. Si está presente, sustituye a los globales; si
+          # no, solo aplica el knob legacy `min_context` de arriba sobre ellos.
+          # Ver docs/dynamic-free-gate.md.
+          # eligibility:
+          #   capabilities: [text]      # text, tool_use, streaming,
+          #                             # structured_output, reasoning
+          #   min_context: 1000000
+          #   exclude_unstable: true    # excluye ids *-alpha/-beta/-preview/…
           # rotation: true   # opt-in: round-robin; por defecto, selección pegajosa
       # Respaldo de PAGO dinámico: el más barato de la lista curada.
       - kind: openrouter_paid
@@ -172,6 +183,33 @@ route:
 #   "deepseek-v3.1":
 #     - "openrouter:deepseek/deepseek-chat-v3.1"
 #     - "cheaperinference:deepseek-v3.1"
+
+# Gate free dinámico (opcional). Ausente ⇒ defaults: sin free_priority (el
+# orden de consumo manda el de expansión), capabilities [tool_use],
+# min_context 128000, exclude_unstable false. Los criterios de elegibilidad se
+# aplican a TODOS los candidatos dinámicos (free y paid, todos los proveedores);
+# los modelos que declaran una capacidad y fallan en runtime (2xx sin
+# tool_calls) entran en la blacklist persistente en disco
+# (persistent-model-blacklist.json en el directorio de estado, sin caducidad:
+# limpieza manual + reinicio). Ver docs/dynamic-free-gate.md.
+# free_gate:
+#   # Orden de consumo del tier free, independiente del orden de los backends
+#   # en la ruta. Proveedores válidos: openrouter, cheaperinference. Sin
+#   # duplicados; un proveedor de la lista sin backend en la ruta se ignora.
+#   free_priority:
+#     - "openrouter"
+#     - "cheaperinference"
+#   # Criterios de elegibilidad globales.
+#   eligibility:
+#     # Capacidades que el modelo debe declarar todas; `text` es implícito
+#     # (excluye speech/transcription). Default: [tool_use].
+#     capabilities: [text, tool_use]   # text, tool_use, streaming,
+#                                      # structured_output, reasoning
+#     # Contexto mínimo declarado (tokens). Default: 128000 (> 0).
+#     min_context: 128000
+#     # Excluir ids inestables (*-alpha, *-beta, *-preview, *-experimental).
+#     # Default false.
+#     exclude_unstable: false
 
 # Observabilidad (opcional). Ausente → el gateway no exporta nada por OTLP y
 # solo expone /metrics en formato Prometheus, como antes.

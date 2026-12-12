@@ -35,7 +35,7 @@ const CHAT_JSON: &str = r#"{
 const CATALOG_ONE: &str = r#"{
     "data": [{
         "id": "acme/one",
-        "context_length": 8000,
+        "context_length": 200000,
         "pricing": {"prompt": "0.000002", "completion": "0.000008"},
         "supported_parameters": ["tools", "tool_choice"]
     }]
@@ -44,7 +44,7 @@ const CATALOG_ONE: &str = r#"{
 const CATALOG_TWO: &str = r#"{
     "data": [{
         "id": "acme/two",
-        "context_length": 8000,
+        "context_length": 200000,
         "pricing": {"prompt": "0.000002", "completion": "0.000008"},
         "supported_parameters": ["tools", "tool_choice"]
     }]
@@ -53,7 +53,7 @@ const CATALOG_TWO: &str = r#"{
 const CATALOG_THREE: &str = r#"{
     "data": [{
         "id": "acme/three",
-        "context_length": 8000,
+        "context_length": 200000,
         "pricing": {"prompt": "0.000002", "completion": "0.000008"},
         "supported_parameters": ["tools", "tool_choice"]
     }]

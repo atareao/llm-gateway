@@ -498,6 +498,7 @@ fn candidate(
         output_price_per_m,
         config_order,
         available,
+        cost_markup: 0.0,
     }
 }
 
@@ -521,28 +522,31 @@ fn provider_names_are_stable() {
 /// (precios del spec: OpenRouter 1.25/2.5, CI 0.8125/1.625).
 #[test]
 fn arbitration_prefers_cheapest_provider_for_same_canonical() {
-    let ordered = providers::arbitrate(vec![
-        candidate(
-            "deepseek-chat-v3.1",
-            openrouter(),
-            "deepseek/deepseek-chat-v3.1",
-            false,
-            1.25,
-            2.5,
-            0,
-            true,
-        ),
-        candidate(
-            "deepseek-chat-v3.1",
-            cheaperinference(),
-            "deepseek-v3.1",
-            false,
-            0.8125,
-            1.625,
-            1,
-            true,
-        ),
-    ]);
+    let ordered = providers::arbitrate(
+        vec![
+            candidate(
+                "deepseek-chat-v3.1",
+                openrouter(),
+                "deepseek/deepseek-chat-v3.1",
+                false,
+                1.25,
+                2.5,
+                0,
+                true,
+            ),
+            candidate(
+                "deepseek-chat-v3.1",
+                cheaperinference(),
+                "deepseek-v3.1",
+                false,
+                0.8125,
+                1.625,
+                1,
+                true,
+            ),
+        ],
+        &[],
+    );
 
     assert_eq!(ordered.len(), 2, "nada se descarta");
     assert_eq!(
@@ -556,28 +560,31 @@ fn arbitration_prefers_cheapest_provider_for_same_canonical() {
 /// Scenario: empate de precio mantiene el orden de config.
 #[test]
 fn arbitration_tie_keeps_config_order() {
-    let ordered = providers::arbitrate(vec![
-        candidate(
-            "model-a",
-            cheaperinference(),
-            "model-a",
-            false,
-            1.0,
-            1.0,
-            1,
-            true,
-        ),
-        candidate(
-            "model-a",
-            openrouter(),
-            "vendor/model-a:latest",
-            false,
-            1.0,
-            1.0,
-            0,
-            true,
-        ),
-    ]);
+    let ordered = providers::arbitrate(
+        vec![
+            candidate(
+                "model-a",
+                cheaperinference(),
+                "model-a",
+                false,
+                1.0,
+                1.0,
+                1,
+                true,
+            ),
+            candidate(
+                "model-a",
+                openrouter(),
+                "vendor/model-a:latest",
+                false,
+                1.0,
+                1.0,
+                0,
+                true,
+            ),
+        ],
+        &[],
+    );
 
     assert_eq!(
         ordered[0].provider,
@@ -590,28 +597,31 @@ fn arbitration_tie_keeps_config_order() {
 /// `is_free` siempre primero de su grupo aunque otro sea barato.
 #[test]
 fn arbitration_puts_free_models_first() {
-    let ordered = providers::arbitrate(vec![
-        candidate(
-            "model-a",
-            openrouter(),
-            "vendor/model-a:free",
-            true,
-            0.0,
-            0.0,
-            0,
-            true,
-        ),
-        candidate(
-            "model-a",
-            cheaperinference(),
-            "model-a",
-            false,
-            0.1,
-            0.1,
-            1,
-            true,
-        ),
-    ]);
+    let ordered = providers::arbitrate(
+        vec![
+            candidate(
+                "model-a",
+                openrouter(),
+                "vendor/model-a:free",
+                true,
+                0.0,
+                0.0,
+                0,
+                true,
+            ),
+            candidate(
+                "model-a",
+                cheaperinference(),
+                "model-a",
+                false,
+                0.1,
+                0.1,
+                1,
+                true,
+            ),
+        ],
+        &[],
+    );
 
     assert_eq!(ordered[0].provider, openrouter(), "free primero");
     assert_eq!(ordered[1].provider, cheaperinference());
@@ -621,48 +631,51 @@ fn arbitration_puts_free_models_first() {
 /// se arbitra por su cuenta.
 #[test]
 fn arbitration_does_not_dedupe_batch_suffix() {
-    let ordered = providers::arbitrate(vec![
-        candidate(
-            "claude-haiku-5.5",
-            cheaperinference(),
-            "claude-haiku-5.5",
-            false,
-            0.068328,
-            0.34164,
-            0,
-            true,
-        ),
-        candidate(
-            "claude-haiku-5.5",
-            openrouter(),
-            "acme/claude-haiku-5.5",
-            false,
-            0.2,
-            0.4,
-            1,
-            true,
-        ),
-        candidate(
-            "claude-haiku-5.5-batch",
-            cheaperinference(),
-            "claude-haiku-5.5-batch",
-            false,
-            0.0425,
-            0.2125,
-            0,
-            true,
-        ),
-        candidate(
-            "claude-haiku-5.5-batch",
-            openrouter(),
-            "acme/claude-haiku-5.5-batch",
-            false,
-            0.1,
-            0.3,
-            1,
-            true,
-        ),
-    ]);
+    let ordered = providers::arbitrate(
+        vec![
+            candidate(
+                "claude-haiku-5.5",
+                cheaperinference(),
+                "claude-haiku-5.5",
+                false,
+                0.068328,
+                0.34164,
+                0,
+                true,
+            ),
+            candidate(
+                "claude-haiku-5.5",
+                openrouter(),
+                "acme/claude-haiku-5.5",
+                false,
+                0.2,
+                0.4,
+                1,
+                true,
+            ),
+            candidate(
+                "claude-haiku-5.5-batch",
+                cheaperinference(),
+                "claude-haiku-5.5-batch",
+                false,
+                0.0425,
+                0.2125,
+                0,
+                true,
+            ),
+            candidate(
+                "claude-haiku-5.5-batch",
+                openrouter(),
+                "acme/claude-haiku-5.5-batch",
+                false,
+                0.1,
+                0.3,
+                1,
+                true,
+            ),
+        ],
+        &[],
+    );
 
     assert_eq!(ordered.len(), 4, "cuatro candidatos, dos grupos");
     assert_eq!(
@@ -683,38 +696,41 @@ fn arbitration_does_not_dedupe_batch_suffix() {
 fn arbitration_group_keeps_position_of_first_candidate() {
     // Expansión: X(barato) @0, Y @1, X(caro) @2. El grupo X ocupa la posición 0
     // (su primer candidato); el grupo Y, la 1.
-    let ordered = providers::arbitrate(vec![
-        candidate(
-            "model-x",
-            cheaperinference(),
-            "model-x",
-            false,
-            0.1,
-            0.1,
-            1,
-            true,
-        ),
-        candidate(
-            "model-y",
-            openrouter(),
-            "vendor/model-y",
-            false,
-            0.5,
-            0.5,
-            0,
-            true,
-        ),
-        candidate(
-            "model-x",
-            openrouter(),
-            "vendor/model-x",
-            false,
-            0.9,
-            0.9,
-            0,
-            true,
-        ),
-    ]);
+    let ordered = providers::arbitrate(
+        vec![
+            candidate(
+                "model-x",
+                cheaperinference(),
+                "model-x",
+                false,
+                0.1,
+                0.1,
+                1,
+                true,
+            ),
+            candidate(
+                "model-y",
+                openrouter(),
+                "vendor/model-y",
+                false,
+                0.5,
+                0.5,
+                0,
+                true,
+            ),
+            candidate(
+                "model-x",
+                openrouter(),
+                "vendor/model-x",
+                false,
+                0.9,
+                0.9,
+                0,
+                true,
+            ),
+        ],
+        &[],
+    );
 
     assert_eq!(
         ordered[0].model_id, "model-x",
@@ -739,38 +755,41 @@ fn arbitration_group_keeps_position_of_first_candidate() {
 /// más barato disponible sube a primero.
 #[test]
 fn arbitration_excludes_quota_gated_candidate() {
-    let ordered = providers::arbitrate(vec![
-        candidate(
-            "deepseek-chat-v3.1",
-            openrouter(),
-            "deepseek/deepseek-chat-v3.1:free",
-            true,
-            0.0,
-            0.0,
-            0,
-            false, // gate de cuota cerrado
-        ),
-        candidate(
-            "deepseek-chat-v3.1",
-            cheaperinference(),
-            "deepseek-v3.1",
-            false,
-            0.8125,
-            1.625,
-            1,
-            true,
-        ),
-        candidate(
-            "deepseek-chat-v3.1",
-            openrouter(),
-            "deepseek/deepseek-chat-v3.1",
-            false,
-            1.25,
-            2.5,
-            0,
-            true,
-        ),
-    ]);
+    let ordered = providers::arbitrate(
+        vec![
+            candidate(
+                "deepseek-chat-v3.1",
+                openrouter(),
+                "deepseek/deepseek-chat-v3.1:free",
+                true,
+                0.0,
+                0.0,
+                0,
+                false, // gate de cuota cerrado
+            ),
+            candidate(
+                "deepseek-chat-v3.1",
+                cheaperinference(),
+                "deepseek-v3.1",
+                false,
+                0.8125,
+                1.625,
+                1,
+                true,
+            ),
+            candidate(
+                "deepseek-chat-v3.1",
+                openrouter(),
+                "deepseek/deepseek-chat-v3.1",
+                false,
+                1.25,
+                2.5,
+                0,
+                true,
+            ),
+        ],
+        &[],
+    );
 
     assert_eq!(ordered.len(), 2, "el gated queda fuera: {ordered:?}");
     assert_eq!(

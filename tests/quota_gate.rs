@@ -268,7 +268,7 @@ fn backend_header(response: &reqwest::Response) -> String {
 /// Catálogo con un único modelo free elegible.
 fn one_model_catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -276,7 +276,7 @@ fn one_model_catalog() -> Value {
 /// Catálogo con un único modelo free elegible con el `id` dado.
 fn single_free_catalog(id: &str) -> Value {
     json!({"data": [
-        {"id": id, "name": id, "context_length": 1000,
+        {"id": id, "name": id, "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -284,9 +284,9 @@ fn single_free_catalog(id: &str) -> Value {
 /// Catálogo con dos modelos free elegibles (mismo tier y contexto → orden por id).
 fn two_model_catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "dyn/bb:free", "name": "BB", "context_length": 1000,
+        {"id": "dyn/bb:free", "name": "BB", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -759,7 +759,7 @@ fn mixed_catalog() -> Value {
         })
     };
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
         paid("z-ai/glm-5.3-flash", "0.0625", "0.03125"),
         paid("qwen/qwen3.7-flash", "0.25", "0.125"),

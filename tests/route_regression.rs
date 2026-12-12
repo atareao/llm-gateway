@@ -117,17 +117,17 @@ async fn spawn_mock(catalog: Value) -> (String, Arc<Mock>) {
 /// blend 3.5 vs 5.5 USD/Mtok) y un estático (`paid/model`).
 fn catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "dyn/bb:free", "name": "BB", "context_length": 1000,
+        {"id": "dyn/bb:free", "name": "BB", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "acme/flash-a", "name": "A", "context_length": 8000,
+        {"id": "acme/flash-a", "name": "A", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.000002", "completion": "0.000008"}},
-        {"id": "acme/flash-b", "name": "B", "context_length": 8000,
+        {"id": "acme/flash-b", "name": "B", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.000004", "completion": "0.000010"}},
-        {"id": "paid/model", "name": "Static", "context_length": 8000,
+        {"id": "paid/model", "name": "Static", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"],
          "pricing": {"prompt": "0.001", "completion": "0.002"}}
     ]})
@@ -179,12 +179,14 @@ fn backend_header(response: &reqwest::Response) -> String {
 }
 
 /// Scenario de regresión (task 1.11): la cadena `static → openrouter_free →
-/// openrouter_paid` mantiene su orden, la selección pegajosa free y el orden
-/// por precio de la lista curada.
+/// openrouter_paid` mantiene la selección pegajosa free y el orden por precio
+/// de la lista curada, con el hoisting free-first del change
+/// `add-dynamic-free-gate` (todo el free delante; estáticos y grupos de pago
+/// después, en orden de expansión).
 ///
-/// 1. El estático OK en primera posición atiende y el resto no se toca.
-/// 2. El estático caído da paso al free sticky (`dyn/aa:free`).
-/// 3. Los free caídos dan paso al pago **más barato** (`acme/flash-a`).
+/// 1. El free disponible se sirve primero y el estático no se toca.
+/// 2. Los free caídos dan paso al estático en orden de expansión (`paid/model`).
+/// 3. El estático caído da paso al pago **más barato** (`acme/flash-a`).
 /// 4. El pago más barato caído hace failover al siguiente por precio
 ///    (`acme/flash-b`), dentro del mismo backend.
 #[tokio::test]
@@ -213,30 +215,30 @@ route:
 "#;
     let gateway = spawn_gateway(yaml, &base).await;
 
-    // 1. Estático primero: atiende y no toca ni free ni pago.
+    // 1. Free-first: el free sticky atiende y el estático no se toca.
     let first = chat(&gateway, "regression-route").await;
     assert_eq!(first.status(), StatusCode::OK);
     assert!(
-        backend_header(&first).contains("paid/model"),
-        "el estático de primera posición atiende: {}",
+        backend_header(&first).contains("dyn/aa:free"),
+        "el free disponible se sirve antes que el estático: {}",
         backend_header(&first)
     );
-    assert_eq!(mock.count("dyn/aa:free"), 0, "el free no se toca");
+    assert_eq!(mock.count("paid/model"), 0, "el estático no se toca");
     assert_eq!(mock.count("acme/flash-a"), 0, "el pago no se toca");
 
-    // 2. Estático caído → free sticky `dyn/aa:free`.
-    mock.set("paid/model", StatusCode::INTERNAL_SERVER_ERROR);
+    // 2. Free caídos → el estático, que queda tras todo el free.
+    mock.set("dyn/aa:free", StatusCode::TOO_MANY_REQUESTS);
+    mock.set("dyn/bb:free", StatusCode::INTERNAL_SERVER_ERROR);
     let second = chat(&gateway, "regression-route").await;
     assert_eq!(second.status(), StatusCode::OK);
     assert!(
-        backend_header(&second).contains("dyn/aa:free"),
-        "el free sticky sigue al estático: {}",
+        backend_header(&second).contains("paid/model"),
+        "tras el free caído atiende el estático en orden de expansión: {}",
         backend_header(&second)
     );
 
-    // 3. Free caídos → el pago más barato (`flash-a`).
-    mock.set("dyn/aa:free", StatusCode::TOO_MANY_REQUESTS);
-    mock.set("dyn/bb:free", StatusCode::INTERNAL_SERVER_ERROR);
+    // 3. Estático caído → el pago más barato (`flash-a`).
+    mock.set("paid/model", StatusCode::INTERNAL_SERVER_ERROR);
     let third = chat(&gateway, "regression-route").await;
     assert_eq!(third.status(), StatusCode::OK);
     assert!(

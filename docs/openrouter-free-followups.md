@@ -236,13 +236,9 @@ coordinador.
 
 ### Follow-ups vivos
 
-- **Deduplicar el alias `z-ai/glm-flash-latest` ≈ `z-ai/glm-5.3-flash`.** El
-  catálogo de OpenRouter publica alias que apuntan al mismo modelo; con
-  `allow: ["z-ai/glm-5.*-flash"]` pueden aparecer dos entradas equivalentes y
-  ocupar dos posiciones del failover.
-- **Permitir `allow` por backend/ruta si algún día se quiere afinar por
-  perfil.** Hoy `allow` es global al bloque `discovery`; si los perfiles
-  necesitaran listas curadas distintas, habría que moverlo a nivel de backend.
-- **Histórico de precios y coste por petición: change aparte
-  `add-observability-ledger` (issue #39).** La selección por precio actual no
-  guarda serie temporal ni imputa coste por petición; eso vive en ese change.
+- **Deduplicar alias de catálogo por `canonical_slug`.** → Issue #94 (change `dedup-openrouter-aliases`). El catálogo publica alias equivalentes (`z-ai/glm-flash-latest` ≈ `z-ai/glm-5.3-flash`); se deduplican por identidad canónica para no ocupar dos posiciones del failover.
+
+### Follow-ups cerrados
+
+- **`allow` por backend/ruta — ya soportado.** `allow` vive en `Discovery`, que cuelga **por backend** (`Backend.discovery: Option<Discovery>`, `src/config.rs:415`); cada backend lleva su `profile`, así que ya se pueden dar listas curadas distintas por perfil. La premisa «global al bloque discovery» quedó obsoleta.
+- **Histórico de precios y coste por petición — cubierto por #39.** El coste por petición lo registra `Metrics::record_ledger_usage` (serie `llm_gateway_cost_usd_total`, `src/metrics.rs:900`) y el histórico de cambios de precio lo emite el evento `gateway_catalog` (`prev_pin`/`prev_pout`, `change_kind`; `openspec/specs/observability/spec.md`).

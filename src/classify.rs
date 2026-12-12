@@ -110,12 +110,31 @@ pub struct PaidContext<'a> {
     pub min_context: Option<u32>,
     /// Patrones glob (`*` = cero o más caracteres) sobre el `model_id`.
     pub allow: &'a [String],
+    /// Markup de coste efectivo del backend (solo selección/routing).
+    pub cost_markup: f64,
 }
 
 impl<'a> PaidContext<'a> {
     /// Construye el contexto de clasificación de pago.
     pub const fn new(min_context: Option<u32>, allow: &'a [String]) -> Self {
-        Self { min_context, allow }
+        Self {
+            min_context,
+            allow,
+            cost_markup: 0.0,
+        }
+    }
+
+    /// Construye el contexto de clasificación de pago con markup explícito.
+    pub const fn with_cost_markup(
+        min_context: Option<u32>,
+        allow: &'a [String],
+        cost_markup: f64,
+    ) -> Self {
+        Self {
+            min_context,
+            allow,
+            cost_markup,
+        }
     }
 }
 
@@ -176,6 +195,12 @@ pub fn blend_price(pricing: &Pricing) -> f64 {
         + COMPLETION_WEIGHT * price_value(pricing.completion.as_ref())
 }
 
+/// Blend efectivo de selección: blend crudo escalado por el sobrecoste del
+/// proveedor. Solo para comparar candidatos; nunca para billing.
+pub fn effective_blend_price(pricing: &Pricing, cost_markup: f64) -> f64 {
+    blend_price(pricing) * (1.0 + cost_markup)
+}
+
 /// Parsea el precio de un campo del catálogo (`0` si falta o no es numérico).
 fn price_value(value: Option<&Value>) -> f64 {
     match value {
@@ -202,7 +227,9 @@ pub fn classify_paid(models: &[ModelEntry], context: PaidContext<'_>) -> Vec<Str
         .filter(|model| is_paid_eligible(model, context.min_context, context.allow))
         .map(|model| {
             (
-                model.pricing.as_ref().map_or(0.0, blend_price),
+                model.pricing.as_ref().map_or(0.0, |pricing| {
+                    effective_blend_price(pricing, context.cost_markup)
+                }),
                 model.context_length.unwrap_or(0),
                 model.id.as_str(),
             )
@@ -343,8 +370,8 @@ fn is_coder(haystack: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClassifyContext, PaidContext, blend_price, classify, classify_paid, ignored_includes,
-        matches_allow,
+        ClassifyContext, PaidContext, blend_price, classify, classify_paid, effective_blend_price,
+        ignored_includes, matches_allow,
     };
     use crate::config::{ClassifyOverrides, Profile};
     use crate::discovery::{ModelEntry, Pricing};
@@ -358,6 +385,7 @@ mod tests {
     /// Modelo elegible con nombre y contexto.
     fn model(id: &str, name: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: Some(name.to_owned()),
             description: None,
@@ -782,6 +810,7 @@ mod tests {
     /// Modelo de pago con precios, contexto y tool-calling explícitos.
     fn paid_model(id: &str, prompt: &str, completion: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -858,6 +887,106 @@ mod tests {
             blend_price(&Pricing::default()),
             0.0,
             "un modelo sin precios tiene blend 0"
+        );
+    }
+
+    /// El blend efectivo escala el crudo por `(1 + cost_markup)`; el crudo no cambia.
+    #[test]
+    fn effective_blend_price_scales_raw_blend() {
+        let pricing = Pricing {
+            prompt: Some(json!("0.5")),
+            completion: Some(json!("0.25")),
+        };
+        assert_eq!(blend_price(&pricing), 0.4375);
+
+        let effective = effective_blend_price(&pricing, 0.20);
+
+        assert!(
+            (effective - 0.525).abs() < 1e-12,
+            "0.4375 * 1.2 = 0.525; obtenido {effective}"
+        );
+        assert_eq!(
+            blend_price(&pricing),
+            0.4375,
+            "el blend crudo de catálogo no depende del markup"
+        );
+    }
+
+    /// Con markup 0 el blend efectivo coincide con el crudo.
+    #[test]
+    fn effective_blend_price_with_zero_markup_equals_raw() {
+        let pricing = Pricing {
+            prompt: Some(json!("0.5")),
+            completion: Some(json!("0.25")),
+        };
+
+        assert_eq!(effective_blend_price(&pricing, 0.0), blend_price(&pricing));
+        assert_eq!(effective_blend_price(&pricing, 0.0), 0.4375);
+    }
+
+    /// `PaidContext::new` conserva su firma y deja `cost_markup` a 0.
+    #[test]
+    fn paid_context_new_defaults_cost_markup_zero() {
+        let allow: Vec<String> = vec![];
+
+        let context = PaidContext::new(None, &allow);
+
+        assert_eq!(context.cost_markup, 0.0);
+    }
+
+    /// Con el mismo markup para todos los modelos del backend, el orden de
+    /// `classify_paid` es el mismo que con markup 0 (mismo factor).
+    #[test]
+    fn classify_paid_same_markup_order_unchanged() {
+        let allow = vec!["z-ai/*".to_owned(), "qwen/*".to_owned()];
+        let models = vec![
+            paid_model("qwen/qwen3.7-flash", "0.25", "0.125", 1_000_000),
+            paid_model("z-ai/glm-5.3-flash", "0.0625", "0.03125", 131_072),
+        ];
+        let raw_order = classify_paid(&models, PaidContext::new(None, &allow));
+        let markup_context = PaidContext {
+            min_context: None,
+            allow: &allow,
+            cost_markup: 0.20,
+        };
+
+        let order = classify_paid(&models, markup_context);
+
+        assert_eq!(order, raw_order, "un único factor no reordena la lista");
+        assert_eq!(
+            order,
+            vec!["z-ai/glm-5.3-flash", "qwen/qwen3.7-flash"],
+            "orden por blend ascendente (ambos escalados por 1.2)"
+        );
+    }
+
+    /// Un modelo free (precio 0) sigue con blend efectivo 0 y fuera del tier
+    /// de pago aunque el markup sea 0.20.
+    #[test]
+    fn classify_paid_free_model_keeps_zero_effective_blend() {
+        let free = Pricing {
+            prompt: Some(json!("0")),
+            completion: Some(json!("0")),
+        };
+        assert_eq!(effective_blend_price(&free, 0.20), 0.0);
+
+        let allow = curated();
+        let models = vec![
+            paid_model("z-ai/glm-5.3-flash", "0", "0", 131_072),
+            paid_model("z-ai/glm-5.1-flash", "0.0625", "0", 131_072),
+        ];
+        let context = PaidContext {
+            min_context: None,
+            allow: &allow,
+            cost_markup: 0.20,
+        };
+
+        let order = classify_paid(&models, context);
+
+        assert_eq!(
+            order,
+            vec!["z-ai/glm-5.1-flash"],
+            "el markup no convierte un modelo free en candidato de pago: {order:?}"
         );
     }
 

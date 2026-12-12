@@ -217,9 +217,9 @@ async fn wait_for_models_failures(mock: &OpenRouterMock, at_least: usize) {
 /// Catálogo con dos modelos free elegibles (mismo tier y contexto → orden por id).
 fn two_model_catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "dyn/bb:free", "name": "BB", "context_length": 1000,
+        {"id": "dyn/bb:free", "name": "BB", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -229,11 +229,11 @@ fn two_model_catalog() -> Value {
 /// dos modelos ambos modos sirven el mismo segundo modelo.
 fn three_model_catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "dyn/bb:free", "name": "BB", "context_length": 1000,
+        {"id": "dyn/bb:free", "name": "BB", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}},
-        {"id": "dyn/cc:free", "name": "CC", "context_length": 1000,
+        {"id": "dyn/cc:free", "name": "CC", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -241,7 +241,7 @@ fn three_model_catalog() -> Value {
 /// Catálogo con un único modelo free elegible.
 fn one_model_catalog() -> Value {
     json!({"data": [
-        {"id": "dyn/aa:free", "name": "AA", "context_length": 1000,
+        {"id": "dyn/aa:free", "name": "AA", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0", "completion": "0"}}
     ]})
 }
@@ -249,7 +249,7 @@ fn one_model_catalog() -> Value {
 /// Catálogo sin modelos elegibles (solo un modelo de pago).
 fn no_eligible_catalog() -> Value {
     json!({"data": [
-        {"id": "paid/only", "name": "Paid", "context_length": 1000,
+        {"id": "paid/only", "name": "Paid", "context_length": 200000,
          "supported_parameters": ["tools", "tool_choice"], "pricing": {"prompt": "0.1", "completion": "0.1"}}
     ]})
 }
@@ -1103,7 +1103,7 @@ async fn min_context_leaves_dynamic_without_candidates_and_uses_static() {
     let (base, mock) = spawn_openrouter(two_model_catalog()).await;
     mock.set("static/fallback", StatusCode::OK);
 
-    // El catálogo tiene modelos (context_length 1000), pero todos quedan por
+    // El catálogo tiene modelos (context_length bajo el min_context del test), pero todos quedan por
     // debajo de `min_context`, así que el dinámico no aporta candidatos.
     let yaml = r#"
 route:
@@ -1116,7 +1116,7 @@ route:
         discovery:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: {cooldown}
-          min_context: 100000
+          min_context: 1000000
       - base_url: "{base}"
         model: "static/fallback"
         api_key_env: "{key_env}"

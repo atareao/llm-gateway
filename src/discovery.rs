@@ -27,8 +27,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::classify::{
-    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, blend_price, classify,
-    classify_paid, matches_allow,
+    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, classify, classify_paid,
+    effective_blend_price, matches_allow,
 };
 use crate::config::{ClassifyOverrides, DEFAULT_REFRESH_INTERVAL_MS, GatewayConfig, Profile};
 use crate::metrics::Metrics;
@@ -57,6 +57,9 @@ const SECS_PER_DAY: u64 = 24 * 60 * 60;
 pub struct ModelEntry {
     /// Identificador del modelo (p. ej. `deepseek/deepseek-r1:free`).
     pub id: String,
+    /// Slug canónico del modelo en el proveedor (equivalencia entre alias).
+    #[serde(default)]
+    pub canonical_slug: Option<String>,
     /// Nombre legible (opcional).
     #[serde(default)]
     pub name: Option<String>,
@@ -72,6 +75,63 @@ pub struct ModelEntry {
     /// Parámetros soportados por el modelo; se exige `tools` y `tool_choice`.
     #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
+}
+
+/// Identidad canónica de una entrada del catálogo: `canonical_slug` si está
+/// presente y no vacío; si no, el propio `id`. El slug se recorta para que un
+/// valor de solo espacios se trate como ausente y la identidad sea consistente.
+fn canonical_identity(entry: &ModelEntry) -> &str {
+    match entry.canonical_slug.as_deref().map(str::trim) {
+        Some(slug) if !slug.is_empty() => slug,
+        _ => &entry.id,
+    }
+}
+
+/// `true` si la entrada es la forma canónica de la identidad (su
+/// `id` coincide con la identidad).
+fn is_canonical(entry: &ModelEntry, identity: &str) -> bool {
+    entry.id == identity
+}
+
+/// Deduplica modelos por identidad canónica conservando un representante
+/// estable. La preferencia por orden es: (a) el id pegajoso (`sticky`) si
+/// pertenece al grupo; (b) la forma canónica (`id == canonical_slug`);
+/// (c) la primera por orden de catálogo. Mantiene el orden de primera
+/// aparición de la identidad.
+///
+/// El llamador debe pasar solo entradas ya elegibles (clasificación, y en el
+/// tier de pago también blacklist y gate): deduplicar antes de filtrar podría
+/// descartar la única entrada del grupo que sobrevive.
+fn dedup_by_canonical(entries: &[ModelEntry], sticky: Option<&str>) -> Vec<ModelEntry> {
+    let rank = |entry: &ModelEntry, identity: &str| {
+        (
+            sticky.is_some_and(|sticky| sticky == entry.id.as_str()),
+            is_canonical(entry, identity),
+        )
+    };
+
+    let mut order: Vec<String> = Vec::new();
+    let mut chosen: HashMap<String, ModelEntry> = HashMap::new();
+
+    for entry in entries {
+        let identity = canonical_identity(entry).to_owned();
+        match chosen.get(&identity) {
+            None => {
+                order.push(identity.clone());
+                chosen.insert(identity, entry.clone());
+            }
+            Some(current) => {
+                if rank(entry, &identity) > rank(current, &identity) {
+                    chosen.insert(identity, entry.clone());
+                }
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|identity| chosen.remove(&identity))
+        .collect()
 }
 
 /// Precios de un modelo. Los valores llegan como cadena o número según el
@@ -1055,16 +1115,17 @@ fn purge_expired(entries: &mut HashMap<String, Instant>) {
     entries.retain(|_, until| *until > now);
 }
 
-/// `blend` de un modelo del catálogo por identificador (`0` si no está).
+/// `blend` efectivo de un modelo del catálogo por identificador (`0` si no
+/// está), escalado por el `cost_markup` del backend correspondiente.
 ///
 /// La clasificación de pago devuelve identificadores; el precio observado se
 /// recupera del catálogo cacheado en el momento de la elección.
-fn blend_of(catalog: &[ModelEntry], id: &str) -> f64 {
+fn blend_of(catalog: &[ModelEntry], id: &str, cost_markup: f64) -> f64 {
     catalog
         .iter()
         .find(|model| model.id == id)
         .and_then(|model| model.pricing.as_ref())
-        .map_or(0.0, blend_price)
+        .map_or(0.0, |pricing| effective_blend_price(pricing, cost_markup))
 }
 
 /// Mejora relativa de `cheaper` frente al precio observado `current`.
@@ -1097,7 +1158,12 @@ enum Tier {
 struct DynamicBackend {
     profile: Profile,
     base_url: String,
-    min_context: Option<u32>,
+    /// Proveedor del backend (`provider_name`): clave del gate de cuota free
+    /// por proveedor (change `add-dynamic-free-gate`).
+    provider: &'static str,
+    /// Criterios de elegibilidad efectivos (override del backend > knob legacy
+    /// `min_context` > criterios globales de `free_gate`).
+    criteria: crate::free_gate::Criteria,
     cooldown: Duration,
     overrides: Option<ClassifyOverrides>,
     /// Tier dinámico del backend.
@@ -1110,6 +1176,8 @@ struct DynamicBackend {
     reselect_interval: Duration,
     /// Mejora relativa mínima de precio exigida para cambiar de modelo de pago.
     min_price_delta: f64,
+    /// Markup de coste efectivo del backend (solo selección/routing).
+    cost_markup: f64,
     /// Rotación round-robin del tier free (opt-in vía `discovery.rotation`).
     rotation: bool,
     /// Contador de rotación del tier free; solo se usa con `rotation = true`.
@@ -1121,7 +1189,7 @@ impl DynamicBackend {
     fn classify_context(&self) -> ClassifyContext<'_> {
         ClassifyContext::new(
             self.profile,
-            self.min_context,
+            Some(self.criteria.min_context),
             self.overrides.as_ref(),
             &self.base_url,
         )
@@ -1133,6 +1201,8 @@ struct QuotaTarget {
     base_url: String,
     api_key_env: Option<String>,
     interval: Duration,
+    /// Proveedor al que pertenece la `base_url`: el gate que abre/cierra.
+    provider: &'static str,
 }
 
 /// Selección pegajosa de un backend de pago.
@@ -1143,10 +1213,124 @@ struct QuotaTarget {
 struct PaidSelection {
     /// Identificador del modelo elegido.
     model: String,
-    /// `blend` observado en el momento de la elección.
+    /// Blend efectivo (con markup) observado en el momento de la elección.
     blend: f64,
     /// Instante de la elección.
     chosen_at: Instant,
+}
+
+/// Resuelve los criterios de elegibilidad efectivos de un backend dinámico
+/// (change `add-dynamic-free-gate`): override completo del backend
+/// (`discovery.eligibility`) > knob legacy `discovery.min_context` (solo el
+/// mínimo) > criterios globales de `free_gate.eligibility`.
+pub(crate) fn resolve_criteria(
+    free_gate: &crate::config::FreeGate,
+    discovery: Option<&crate::config::Discovery>,
+) -> crate::free_gate::Criteria {
+    match discovery.and_then(|discovery| discovery.eligibility.clone()) {
+        Some(eligibility) => crate::free_gate::Criteria::from_eligibility(&eligibility),
+        None => {
+            let mut criteria = crate::free_gate::Criteria::from_eligibility(&free_gate.eligibility);
+            if let Some(min_context) = discovery.and_then(|discovery| discovery.min_context) {
+                criteria.min_context = min_context;
+            }
+            criteria
+        }
+    }
+}
+
+/// Reordena `candidates` (ids) por los criterios de preferencia (change
+/// `add-dynamic-free-gate`): implicit-caching, salud reciente (blacklist
+/// transitoria) y latencia. Reordenación **estable** que no excluye: a
+/// igualdad de preferencias se conserva el orden de entrada, que ya trae el
+/// contexto y el blend de la clasificación.
+fn order_models_by_preference(
+    candidates: Vec<String>,
+    catalog: &[ModelEntry],
+    blacklist: &Blacklist,
+) -> Vec<String> {
+    let by_id: HashMap<&str, &ModelEntry> = catalog
+        .iter()
+        .map(|model| (model.id.as_str(), model))
+        .collect();
+    let health = BlacklistHealth(blacklist);
+    let preferences: Vec<crate::free_gate::PreferenceModel> = candidates
+        .into_iter()
+        .filter_map(|id| {
+            let model = by_id.get(id.as_str())?;
+            Some(crate::free_gate::PreferenceModel {
+                id,
+                features: crate::free_gate::CandidateFeatures::from_openrouter(model),
+                context_length: model.context_length,
+            })
+        })
+        .collect();
+    crate::free_gate::order_by_preference(preferences, &health)
+        .into_iter()
+        .map(|model| model.id)
+        .collect()
+}
+
+/// Vista de salud de [`Blacklist`] para la reordenación por preferencias: un
+/// modelo en blacklist transitoria (cooldown por 429/5xx) falló recientemente.
+/// La latencia reciente todavía no se mide: siempre `None` (sin medición, sin
+/// reordenar por ese criterio).
+pub(crate) struct BlacklistHealth<'a>(pub(crate) &'a Blacklist);
+
+impl crate::free_gate::HealthLookup for BlacklistHealth<'_> {
+    fn recently_failed(&self, model: &str) -> bool {
+        self.0.is_blocked(model)
+    }
+
+    fn latency(&self, _model: &str) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+/// Modelos free del catálogo que superan los criterios de elegibilidad del
+/// backend y el contexto estimado de la petición, con precio conocido.
+///
+/// Sustituye al filtro `free + tool-calling` de [`eligible_models`]: la
+/// exigencia de capacidades ahora vive en los criterios (`capabilities`, por
+/// defecto `[tool_use]`, comportamiento idéntico al previo). Cada exclusión se
+/// contabiliza con su motivo (change `add-dynamic-free-gate`).
+fn free_eligible_models(
+    catalog: &[ModelEntry],
+    entry: &DynamicBackend,
+    request_tokens: Option<u64>,
+    metrics: &Metrics,
+) -> Vec<ModelEntry> {
+    catalog
+        .iter()
+        .filter(|model| is_free(model))
+        .filter_map(|model| {
+            let features = crate::free_gate::CandidateFeatures::from_openrouter(model);
+            match crate::free_gate::evaluate(
+                &model.id,
+                &features,
+                model.context_length,
+                &entry.criteria,
+                request_tokens,
+            ) {
+                Some(reason) => {
+                    metrics.record_candidate_exclusion(reason, 1);
+                    None
+                }
+                None => Some(model.clone()),
+            }
+        })
+        // Precio conocido obligatorio (change `add-dynamic-free-gate`), el
+        // mismo criterio que la expansión de CheaperInference: un precio
+        // desconocido (`∞`, no parseable) excluye al candidato —nunca se
+        // degrada a `∞` para intentarlo el último.
+        .filter(|model| match price_per_token(model) {
+            Some(_) => true,
+            None => {
+                metrics.record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
+                false
+            }
+        })
+        .collect()
 }
 
 /// Registro de cachés de catálogo, una por `base_url` dinámica.
@@ -1169,10 +1353,15 @@ pub struct Registry {
     /// `false` con `observability.events: false`: suprime los tres eventos del
     /// ledger (catálogo, selección y petición) sin tocar métricas ni OTLP.
     ledger_events: bool,
-    /// Deadline del gate global de cuota free agotada; `None` si está cerrado.
-    free_quota_exhausted_until: RwLock<Option<SystemTime>>,
+    /// Deadline de cuota free agotada **por proveedor** (change
+    /// `add-dynamic-free-gate`): un proveedor agotado no bloquea al resto.
+    /// Ausente del mapa ⇒ gate cerrado para ese proveedor.
+    free_quota_exhausted_until: RwLock<HashMap<String, SystemTime>>,
     /// `true` si algún backend dinámico respeta la cuota diaria.
     respect_daily_quota: bool,
+    /// Proveedores con gate de cuota activo (algún backend free suyo respeta
+    /// la cuota diaria): solo ellos pueden abrir el gate.
+    quota_providers: HashSet<String>,
     /// Objetivos del sondeo proactivo, uno por `base_url` que respeta la cuota.
     quota_targets: Vec<QuotaTarget>,
     /// Selección pegajosa por `(route, backend)` de los backends de pago.
@@ -1194,6 +1383,7 @@ impl Registry {
         let mut index = HashMap::new();
         let mut quota_targets: Vec<QuotaTarget> = Vec::new();
         let mut respect_daily_quota = false;
+        let mut quota_providers: HashSet<String> = HashSet::new();
 
         for (route_idx, route) in config.route.iter().enumerate() {
             for (backend_idx, backend) in route.backend.iter().enumerate() {
@@ -1215,8 +1405,10 @@ impl Registry {
                 });
                 let respect = backend.is_free_tier()
                     && discovery.is_none_or(|discovery| discovery.respect_daily_quota);
+                let provider = crate::providers::provider_name(backend.kind);
                 if respect {
                     respect_daily_quota = true;
+                    quota_providers.insert(provider.to_owned());
                     let interval = discovery.map_or(
                         Duration::from_millis(crate::config::DEFAULT_QUOTA_POLL_INTERVAL_MS),
                         |discovery| discovery.quota_poll_interval(),
@@ -1240,6 +1432,7 @@ impl Registry {
                             base_url: backend.base_url.clone(),
                             api_key_env: backend.api_key_env.clone(),
                             interval,
+                            provider,
                         }),
                     }
                 }
@@ -1262,7 +1455,8 @@ impl Registry {
                 dynamic.push(DynamicBackend {
                     profile: backend.profile(),
                     base_url: backend.base_url.clone(),
-                    min_context: discovery.and_then(|discovery| discovery.min_context),
+                    provider,
+                    criteria: resolve_criteria(&config.free_gate, discovery),
                     cooldown: discovery
                         .map(|discovery| discovery.blacklist_cooldown())
                         .unwrap_or(Duration::from_millis(
@@ -1282,6 +1476,7 @@ impl Registry {
                         .map_or(crate::config::DEFAULT_MIN_PRICE_DELTA, |discovery| {
                             discovery.min_price_delta
                         }),
+                    cost_markup: backend.effective_cost_markup(),
                     rotation: discovery.is_some_and(|discovery| discovery.rotation),
                     rotation_counter: AtomicUsize::new(0),
                 });
@@ -1301,8 +1496,9 @@ impl Registry {
             blacklist: Arc::new(Blacklist::new(Arc::clone(&metrics))),
             metrics,
             ledger_events: config.ledger_events_enabled(),
-            free_quota_exhausted_until: RwLock::new(None),
+            free_quota_exhausted_until: RwLock::new(HashMap::new()),
             respect_daily_quota,
+            quota_providers,
             quota_targets,
             paid_selections: RwLock::new(HashMap::new()),
             free_selections: RwLock::new(HashMap::new()),
@@ -1427,8 +1623,8 @@ impl Registry {
     ///
     /// Exige que el backend respete la cuota, que exista catálogo para su
     /// `base_url` (si no, no habría aportado candidatos de todos modos) y que el
-    /// gate esté abierto. Lo usa `expand_backends` para contar **un** salto por
-    /// petición y ruta, no uno por backend free.
+    /// gate de **su proveedor** esté abierto. Lo usa `expand_backends` para
+    /// contar **un** salto por petición y ruta, no uno por backend free.
     pub fn free_quota_skip(&self, route: usize, backend: usize) -> bool {
         let Some(entry) = self.dynamic(route, backend) else {
             return false;
@@ -1436,23 +1632,23 @@ impl Registry {
         entry.tier == Tier::Free
             && entry.respect_daily_quota
             && self.catalogs.contains_key(&entry.base_url)
-            && self.quota_gate_open()
+            && self.quota_gate_open(entry.provider)
     }
 
-    /// Abre el gate global de cuota free hasta `deadline`.
+    /// Abre el gate de cuota free **del proveedor** hasta `deadline`.
     ///
-    /// No hace nada si ningún backend respeta la cuota o si `deadline` ya venció.
-    /// El deadline se acota a [`MAX_QUOTA_GATE`].
+    /// No hace nada si ningún backend de ese proveedor respeta la cuota o si
+    /// `deadline` ya venció. El deadline se acota a [`MAX_QUOTA_GATE`].
     ///
-    /// Política deliberada de «conservar el deadline más lejano»: si el gate ya
-    /// está abierto, un `429` con un deadline anterior **no** lo acorta. Un mismo
-    /// agotamiento puede llegar por varias rutas y `base_url` con resets
-    /// ligeramente distintos; acortar por el primero en llegar cerraría el gate
-    /// antes de que la cuota se recupere de verdad, así que se conserva el
-    /// vencimiento más lejano. El sondeo es quien puede cerrarlo antes (ver
-    /// [`Registry::close_quota_gate`]).
-    pub fn open_quota_gate(&self, deadline: SystemTime) {
-        if !self.respect_daily_quota {
+    /// Política deliberada de «conservar el deadline más lejano»: si el gate del
+    /// proveedor ya está abierto, un `429` con un deadline anterior **no** lo
+    /// acorta. Un mismo agotamiento puede llegar por varias rutas y `base_url`
+    /// con resets ligeramente distintos; acortar por el primero en llegar
+    /// cerraría el gate antes de que la cuota se recupere de verdad, así que se
+    /// conserva el vencimiento más lejano. El sondeo es quien puede cerrarlo
+    /// antes (ver [`Registry::close_quota_gate`]).
+    pub fn open_quota_gate(&self, provider: &str, deadline: SystemTime) {
+        if !self.quota_providers.contains(provider) {
             return;
         }
         let now = SystemTime::now();
@@ -1464,25 +1660,34 @@ impl Registry {
             .free_quota_exhausted_until
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none_or(|existing| existing < deadline) {
-            *guard = Some(deadline);
+        match guard.entry(provider.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(mut existing)
+                if *existing.get() < deadline =>
+            {
+                *existing.get_mut() = deadline;
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(deadline);
+            }
+            // Deadline ya registrado más lejano: se conserva.
+            std::collections::hash_map::Entry::Occupied(_) => {}
         }
     }
 
-    /// `true` si el gate de cuota free está abierto.
+    /// `true` si el gate de cuota free **del proveedor** está abierto.
     ///
     /// El camino rápido (gate cerrado o deadline vigente) solo toma el lock de
     /// **lectura**; únicamente cuando el deadline ha vencido se promueve a
     /// escritura para purgarlo (doble comprobación).
-    pub fn quota_gate_open(&self) -> bool {
+    pub fn quota_gate_open(&self, provider: &str) -> bool {
         let now = SystemTime::now();
         {
             let guard = self
                 .free_quota_exhausted_until
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match *guard {
-                Some(deadline) if deadline > now => return true,
+            match guard.get(provider) {
+                Some(deadline) if *deadline > now => return true,
                 None => return false,
                 Some(_) => {}
             }
@@ -1492,27 +1697,27 @@ impl Registry {
             .free_quota_exhausted_until
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
+        match guard.get(provider).copied() {
             Some(deadline) if deadline > SystemTime::now() => true,
             Some(_) => {
-                *guard = None;
+                guard.remove(provider);
                 false
             }
             None => false,
         }
     }
 
-    /// Cierra el gate de cuota free si estaba abierto.
+    /// Cierra el gate de cuota free **del proveedor** si estaba abierto.
     ///
     /// Lo usa el sondeo: si vuelve a observar cuota disponible (`remaining > 0`)
     /// —por ejemplo justo tras el reset a las 00:00 UTC— el gate debe cerrarse de
     /// inmediato en lugar de bloquear el tier free hasta el deadline.
-    pub fn close_quota_gate(&self) {
+    pub fn close_quota_gate(&self, provider: &str) {
         let mut guard = self
             .free_quota_exhausted_until
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = None;
+        guard.remove(provider);
     }
     /// Backend dinámico registrado en `(route, backend)`, si lo hay.
     fn dynamic(&self, route: usize, backend: usize) -> Option<&DynamicBackend> {
@@ -1538,11 +1743,19 @@ impl Registry {
     ///
     /// Devuelve una lista vacía si el backend no es dinámico, no hay catálogo o
     /// el perfil no aporta candidatos.
-    pub async fn expand(&self, route: usize, backend: usize) -> Vec<String> {
+    pub async fn expand(
+        &self,
+        route: usize,
+        backend: usize,
+        request_tokens: Option<u64>,
+    ) -> Vec<String> {
         let Some(entry) = self.dynamic(route, backend) else {
             return Vec::new();
         };
-        if entry.tier == Tier::Free && entry.respect_daily_quota && self.quota_gate_open() {
+        if entry.tier == Tier::Free
+            && entry.respect_daily_quota
+            && self.quota_gate_open(entry.provider)
+        {
             // El conteo del salto lo hace `expand_backends` una vez por petición y
             // ruta; aquí `expand` se ejecuta una vez por backend.
             return Vec::new();
@@ -1555,8 +1768,8 @@ impl Registry {
         };
 
         match entry.tier {
-            Tier::Free => self.expand_free(route, backend, entry, &catalog),
-            Tier::Paid => self.expand_paid(route, backend, entry, &catalog),
+            Tier::Free => self.expand_free(route, backend, entry, &catalog, request_tokens),
+            Tier::Paid => self.expand_paid(route, backend, entry, &catalog, request_tokens),
         }
     }
 
@@ -1573,8 +1786,19 @@ impl Registry {
         backend: usize,
         entry: &DynamicBackend,
         catalog: &[ModelEntry],
+        request_tokens: Option<u64>,
     ) -> Vec<String> {
-        let eligible = eligible_models(catalog);
+        // La selección pegajosa se lee antes del dedup para conservar su alias
+        // como representante (evita cambios de modelo sin motivo). El dedup va
+        // DESPUÉS de la elegibilidad: nunca sobre el catálogo completo.
+        let sticky = self
+            .free_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .cloned();
+        let eligible = free_eligible_models(catalog, entry, request_tokens, &self.metrics);
+        let eligible = dedup_by_canonical(&eligible, sticky.as_deref());
         let ordered = classify(&eligible, entry.classify_context());
         self.metrics
             .record_discovery_profile(&entry.base_url, entry.profile, ordered.len());
@@ -1585,6 +1809,12 @@ impl Registry {
             self.write_free_selections().remove(&(route, backend));
             return candidates;
         }
+
+        // Criterios de preferencia (change `add-dynamic-free-gate`):
+        // reordenación estable que no excluye — implicit-caching, salud
+        // reciente y latencia— por delante de la selección pegajosa, que solo
+        // estabiliza la cabeza.
+        candidates = order_models_by_preference(candidates, &eligible, &self.blacklist);
 
         if entry.rotation {
             let offset = entry.rotation_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
@@ -1623,13 +1853,74 @@ impl Registry {
         backend: usize,
         entry: &DynamicBackend,
         catalog: &[ModelEntry],
+        request_tokens: Option<u64>,
     ) -> Vec<String> {
         self.warn_unmatched_allow(entry, catalog);
 
-        let context = PaidContext::new(entry.min_context, &entry.allow);
-        let candidates = self
-            .blacklist
-            .retain_eligible(&classify_paid(catalog, context));
+        // El sticky se lee antes del dedup para conservar su alias como
+        // representante. El dedup va DESPUÉS de la elegibilidad, blacklist y
+        // gate — solo entre entradas que sobrevivieron a
+        // classify+blacklist+gate; nunca sobre el catálogo completo, o podría
+        // descartarse la única entrada elegible del grupo.
+        let sticky_model = self
+            .paid_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .map(|selection| selection.model.clone());
+        // by_id se construye sobre el catálogo COMPLETO (no dedup) para que
+        // cualquier id (incluido un sticky alias colapsado) resuelva y los
+        // eventos de selección no se etiqueten `removed` por el dedup.
+        let by_id: HashMap<&str, &ModelEntry> = catalog
+            .iter()
+            .map(|model| (model.id.as_str(), model))
+            .collect();
+        let context = PaidContext::with_cost_markup(
+            Some(entry.criteria.min_context),
+            &entry.allow,
+            entry.cost_markup,
+        );
+        let eligible_entries: Vec<ModelEntry> = classify_paid(catalog, context)
+            .into_iter()
+            .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
+            .collect();
+        // Blacklist antes del dedup (purga cooldowns) para no perder el grupo
+        // cuando solo el representante está bloqueado.
+        let eligible_ids: Vec<String> = eligible_entries.iter().map(|m| m.id.clone()).collect();
+        let allowed_ids = self.blacklist.retain_eligible(&eligible_ids);
+        let allowed: HashSet<&str> = allowed_ids.iter().map(String::as_str).collect();
+        let after_blacklist: Vec<ModelEntry> = eligible_entries
+            .into_iter()
+            .filter(|model| allowed.contains(model.id.as_str()))
+            .collect();
+        // Criterios globales que la clasificación de pago no cubre (inestables
+        // con `exclude_unstable`, contexto de la petición estimada). Cada
+        // exclusión se contabiliza con su motivo (change
+        // `add-dynamic-free-gate`). Se aplica antes del dedup por la misma
+        // razón que la blacklist.
+        let survivors: Vec<ModelEntry> = after_blacklist
+            .into_iter()
+            .filter(|model| {
+                let features = crate::free_gate::CandidateFeatures::from_openrouter(model);
+                match crate::free_gate::evaluate(
+                    &model.id,
+                    &features,
+                    model.context_length,
+                    &entry.criteria,
+                    request_tokens,
+                ) {
+                    Some(reason) => {
+                        self.metrics.record_candidate_exclusion(reason, 1);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect();
+        let candidates: Vec<String> = dedup_by_canonical(&survivors, sticky_model.as_deref())
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
 
         let Some(cheapest) = candidates.first().cloned() else {
             // Sin candidatos elegibles (lista curada vacía, sin coincidencias o
@@ -1640,7 +1931,7 @@ impl Registry {
 
         let mut selections = self.write_selections();
         let sticky = selections.get(&(route, backend)).cloned();
-        let cheapest_blend = blend_of(catalog, &cheapest);
+        let cheapest_blend = blend_of(catalog, &cheapest, entry.cost_markup);
 
         let chosen = match &sticky {
             Some(selection) if selection.model != cheapest => {
@@ -1663,7 +1954,7 @@ impl Registry {
             Some(selection) if selection.model == chosen => selection.chosen_at,
             _ => Instant::now(),
         };
-        let observed = blend_of(catalog, &chosen);
+        let observed = blend_of(catalog, &chosen, entry.cost_markup);
         selections.insert(
             (route, backend),
             PaidSelection {
@@ -1779,10 +2070,19 @@ impl Registry {
             let Some(catalog) = cache.ensure().await else {
                 continue;
             };
-            let eligible = eligible_models(&catalog);
+            // Dedup por identidad canónica DESPUÉS de la elegibilidad (mismo
+            // criterio que expand_free); sin sticky aquí porque /v1/models no
+            // expone selección por ruta.
+            let eligible = free_eligible_models(&catalog, entry, None, &self.metrics);
+            let eligible = dedup_by_canonical(&eligible, None);
             for id in classify(&eligible, entry.classify_context()) {
-                if !seen.contains(&id) {
-                    seen.insert(id.clone());
+                let identity = eligible
+                    .iter()
+                    .find(|model| model.id == id)
+                    .map(canonical_identity)
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                if seen.insert(identity) {
                     ids.push(id);
                 }
             }
@@ -1850,6 +2150,7 @@ impl Registry {
                 base_url: target.base_url.clone(),
                 api_key_env: target.api_key_env.clone(),
                 interval: target.interval,
+                provider: target.provider,
             };
             handles.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(target.interval);
@@ -1885,16 +2186,16 @@ impl Registry {
                     .record_free_quota_remaining(&target.base_url, remaining);
                 if remaining == 0 {
                     if let Some(deadline) = quota_deadline(None) {
-                        self.open_quota_gate(deadline);
+                        self.open_quota_gate(target.provider, deadline);
                         tracing::warn!(
                             base_url = %target.base_url,
                             "cuota diaria free agotada (sondeo); gate abierto"
                         );
                     }
-                } else if self.quota_gate_open() {
+                } else if self.quota_gate_open(target.provider) {
                     // La cuota volvió (p. ej. justo tras el reset a las 00:00 UTC):
                     // se cierra el gate de inmediato en vez de esperar al deadline.
-                    self.close_quota_gate();
+                    self.close_quota_gate(target.provider);
                     tracing::info!(
                         base_url = %target.base_url,
                         remaining,
@@ -1951,6 +2252,7 @@ mod tests {
 
     fn entry(id: &str, params: &[&str], prompt: Value, completion: Value) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -1960,6 +2262,16 @@ mod tests {
                 completion: Some(completion),
             }),
             supported_parameters: Some(params.iter().map(|p| (*p).to_owned()).collect()),
+        }
+    }
+
+    /// Entrada free de los tests de expansión, con contexto declarado: los
+    /// criterios globales (`min_context` 128000 por defecto) exigen contexto
+    /// demostrable y una entrada sin `context_length` cuenta como 0.
+    fn free_entry(id: &str, params: &[&str], context_length: u32) -> ModelEntry {
+        ModelEntry {
+            context_length: Some(context_length),
+            ..entry(id, params, json!("0"), json!("0"))
         }
     }
 
@@ -2216,6 +2528,95 @@ route:
         );
     }
 
+    fn entry_with_slug(
+        id: &str,
+        slug: Option<&str>,
+        prompt: Value,
+        completion: Value,
+    ) -> ModelEntry {
+        ModelEntry {
+            canonical_slug: slug.map(str::to_owned),
+            ..entry(id, &["tools", "tool_choice"], prompt, completion)
+        }
+    }
+
+    #[test]
+    fn canonical_identity_uses_slug_when_present() {
+        let model = entry_with_slug("alias", Some("acme/canonical"), json!("0"), json!("0"));
+        assert_eq!(canonical_identity(&model), "acme/canonical");
+    }
+
+    #[test]
+    fn canonical_identity_falls_back_to_id_when_slug_missing_or_blank() {
+        let none = entry_with_slug("acme/id", None, json!("0"), json!("0"));
+        let empty = entry_with_slug("acme/id", Some(""), json!("0"), json!("0"));
+        let spaces = entry_with_slug("acme/id", Some("   "), json!("0"), json!("0"));
+        assert_eq!(canonical_identity(&none), "acme/id");
+        assert_eq!(canonical_identity(&empty), "acme/id");
+        assert_eq!(canonical_identity(&spaces), "acme/id");
+    }
+
+    #[test]
+    fn canonical_identity_trims_slug() {
+        let model = entry_with_slug("alias", Some("  acme/canonical  "), json!("0"), json!("0"));
+        assert_eq!(canonical_identity(&model), "acme/canonical");
+    }
+
+    #[test]
+    fn dedup_by_canonical_prefers_canonical_entry_even_when_it_arrives_later() {
+        let alias = entry_with_slug(
+            "acme/flash-latest",
+            Some("acme/flash"),
+            json!("0"),
+            json!("0"),
+        );
+        let canonical = entry_with_slug("acme/flash", Some("acme/flash"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[alias, canonical], None);
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme/flash"]);
+    }
+
+    #[test]
+    fn dedup_by_canonical_keeps_first_when_only_aliases_exist() {
+        let first = entry_with_slug(
+            "acme/flash-latest",
+            Some("acme/flash"),
+            json!("0"),
+            json!("0"),
+        );
+        let second = entry_with_slug("acme/flash-v2", Some("acme/flash"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[first, second], None);
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme/flash-latest"]);
+    }
+
+    #[test]
+    fn dedup_by_canonical_prefers_sticky_alias_over_canonical() {
+        let alias = entry_with_slug(
+            "acme/flash-latest",
+            Some("acme/flash"),
+            json!("0"),
+            json!("0"),
+        );
+        let canonical = entry_with_slug("acme/flash", Some("acme/flash"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[alias.clone(), canonical], Some("acme/flash-latest"));
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["acme/flash-latest"],
+            "sticky alias debe conservarse"
+        );
+    }
+
+    #[test]
+    fn dedup_by_canonical_does_not_keep_sticky_outside_group() {
+        let a = entry_with_slug("acme/a", Some("acme/a"), json!("0"), json!("0"));
+        let b = entry_with_slug("acme/b", Some("acme/b"), json!("0"), json!("0"));
+        let out = dedup_by_canonical(&[a, b], Some("acme/other"));
+        let ids: Vec<_> = out.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme/a", "acme/b"]);
+    }
+
     /// N3: `eligible_model_ids` deduplica modelos solapados entre perfiles y
     /// mantiene el orden de primera aparición entre llamadas.
     #[tokio::test]
@@ -2233,7 +2634,7 @@ route:
 "#;
         let config: GatewayConfig = serde_saphyr::from_str(yaml).expect("config de test válida");
         let registry = Registry::new(&config, reqwest::Client::new(), metrics());
-        let free = |id: &str| entry(id, &["tools", "tool_choice"], json!("0"), json!("0"));
+        let free = |id: &str| free_entry(id, &["tools", "tool_choice"], 200_000);
         registry
             .catalog("http://a.test/v1")
             .expect("caché del primer backend")
@@ -2436,13 +2837,25 @@ route:
             reqwest::Client::new(),
             metrics(),
         );
-        assert!(!registry.quota_gate_open(), "el gate arranca cerrado");
+        assert!(
+            !registry.quota_gate_open("openrouter"),
+            "el gate arranca cerrado"
+        );
 
-        registry.open_quota_gate(std::time::SystemTime::now() + Duration::from_millis(50));
-        assert!(registry.quota_gate_open(), "el gate debe abrirse");
+        registry.open_quota_gate(
+            "openrouter",
+            std::time::SystemTime::now() + Duration::from_millis(50),
+        );
+        assert!(
+            registry.quota_gate_open("openrouter"),
+            "el gate debe abrirse"
+        );
 
         std::thread::sleep(Duration::from_millis(90));
-        assert!(!registry.quota_gate_open(), "el gate debe expirar");
+        assert!(
+            !registry.quota_gate_open("openrouter"),
+            "el gate debe expirar"
+        );
     }
 
     #[test]
@@ -2466,8 +2879,14 @@ route:
         let registry = Registry::new(&config, reqwest::Client::new(), metrics());
         assert!(!registry.respect_daily_quota());
 
-        registry.open_quota_gate(std::time::SystemTime::now() + Duration::from_secs(60));
-        assert!(!registry.quota_gate_open(), "el gate no debe abrirse");
+        registry.open_quota_gate(
+            "openrouter",
+            std::time::SystemTime::now() + Duration::from_secs(60),
+        );
+        assert!(
+            !registry.quota_gate_open("openrouter"),
+            "el gate no debe abrirse"
+        );
     }
 
     #[tokio::test]
@@ -2478,28 +2897,30 @@ route:
         registry
             .catalog(base)
             .expect("caché registrada")
-            .seed(vec![entry(
+            .seed(vec![free_entry(
                 "dyn/aa:free",
                 &["tools", "tool_choice"],
-                json!("0"),
-                json!("0"),
+                200_000,
             )]);
 
         assert_eq!(
-            registry.expand(0, 0).await.len(),
+            registry.expand(0, 0, None).await.len(),
             1,
             "sin gate debe haber candidato"
         );
 
-        registry.open_quota_gate(std::time::SystemTime::now() + Duration::from_millis(50));
+        registry.open_quota_gate(
+            "openrouter",
+            std::time::SystemTime::now() + Duration::from_millis(50),
+        );
         assert!(
-            registry.expand(0, 0).await.is_empty(),
+            registry.expand(0, 0, None).await.is_empty(),
             "con el gate abierto no debe haber candidatos free"
         );
 
         std::thread::sleep(Duration::from_millis(90));
         assert_eq!(
-            registry.expand(0, 0).await.len(),
+            registry.expand(0, 0, None).await.len(),
             1,
             "al expirar el gate el free vuelve a proponerse"
         );
@@ -2521,9 +2942,9 @@ route:
 
         // Abrir gate con deadline = ahora + 50ms (SystemTime)
         let deadline = std::time::SystemTime::now() + Duration::from_millis(50);
-        registry.open_quota_gate(deadline);
+        registry.open_quota_gate("openrouter", deadline);
         assert!(
-            registry.quota_gate_open(),
+            registry.quota_gate_open("openrouter"),
             "gate debe abrirse con SystemTime future"
         );
 
@@ -2531,7 +2952,7 @@ route:
         // que SystemTime::now() haya avanzado mientras Instant no lo haría).
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
-            !registry.quota_gate_open(),
+            !registry.quota_gate_open("openrouter"),
             "gate debe expirar: SystemTime avanza durante el sueño, Instant no"
         );
     }
@@ -2606,8 +3027,11 @@ route:
         let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
 
         let deadline = std::time::SystemTime::now() + Duration::from_secs(60);
-        registry.open_quota_gate(deadline);
-        assert!(registry.quota_gate_open(), "gate abierto con SystemTime");
+        registry.open_quota_gate("openrouter", deadline);
+        assert!(
+            registry.quota_gate_open("openrouter"),
+            "gate abierto con SystemTime"
+        );
     }
 
     /// Scenario: close_quota_gate cierra el gate inmediatamente.
@@ -2618,11 +3042,17 @@ route:
         let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
 
         let deadline = std::time::SystemTime::now() + Duration::from_secs(60);
-        registry.open_quota_gate(deadline);
-        assert!(registry.quota_gate_open(), "gate abierto antes de cerrar");
+        registry.open_quota_gate("openrouter", deadline);
+        assert!(
+            registry.quota_gate_open("openrouter"),
+            "gate abierto antes de cerrar"
+        );
 
-        registry.close_quota_gate();
-        assert!(!registry.quota_gate_open(), "gate cerrado inmediatamente");
+        registry.close_quota_gate("openrouter");
+        assert!(
+            !registry.quota_gate_open("openrouter"),
+            "gate cerrado inmediatamente"
+        );
     }
 
     /// Scenario: Gate expira correctamente en tiempo real (SystemTime).
@@ -2633,11 +3063,17 @@ route:
         let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
 
         let deadline = std::time::SystemTime::now() + Duration::from_millis(50);
-        registry.open_quota_gate(deadline);
-        assert!(registry.quota_gate_open(), "gate abierto inicialmente");
+        registry.open_quota_gate("openrouter", deadline);
+        assert!(
+            registry.quota_gate_open("openrouter"),
+            "gate abierto inicialmente"
+        );
 
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!registry.quota_gate_open(), "gate expirado en tiempo real");
+        assert!(
+            !registry.quota_gate_open("openrouter"),
+            "gate expirado en tiempo real"
+        );
     }
 
     /// Scenario: Cambio de pegajoso por baja del catálogo → si el modelo
@@ -2648,30 +3084,30 @@ route:
         let base = "http://sticky-free.test/v1";
         let registry = Registry::new(&quota_config(base), reqwest::Client::new(), metrics());
         let catalog = registry.catalog(base).expect("caché registrada");
-        let free = |id: &str| entry(id, &["tools", "tool_choice"], json!("0"), json!("0"));
+        let free = |id: &str| free_entry(id, &["tools", "tool_choice"], 200_000);
 
         catalog.seed(vec![free("dyn/aa:free"), free("dyn/bb:free")]);
-        let first = registry.expand(0, 0).await;
+        let first = registry.expand(0, 0, None).await;
         assert_eq!(
             first.first().map(String::as_str),
             Some("dyn/aa:free"),
             "la primera elección es la cabeza de la clasificación"
         );
         assert_eq!(
-            registry.expand(0, 0).await,
+            registry.expand(0, 0, None).await,
             first,
             "el modelo pegajoso se mantiene entre expansiones"
         );
 
         catalog.seed(vec![free("dyn/bb:free")]);
-        let switched = registry.expand(0, 0).await;
+        let switched = registry.expand(0, 0, None).await;
         assert_eq!(
             switched.first().map(String::as_str),
             Some("dyn/bb:free"),
             "si el pegajoso sale del catálogo se elige el primer elegible"
         );
         assert_eq!(
-            registry.expand(0, 0).await,
+            registry.expand(0, 0, None).await,
             switched,
             "el nuevo pegajoso también se mantiene"
         );
@@ -2699,16 +3135,15 @@ route:
         registry
             .catalog(base)
             .expect("caché registrada")
-            .seed(vec![entry(
+            .seed(vec![free_entry(
                 "dyn/aa:free",
                 &["tools", "tool_choice"],
-                json!("0"),
-                json!("0"),
+                200_000,
             )]);
 
         for _ in 0..2 {
             assert_eq!(
-                registry.expand(0, 0).await,
+                registry.expand(0, 0, None).await,
                 vec!["dyn/aa:free".to_owned()],
                 "con un solo candidato la rotación es un no-op"
             );
@@ -2748,6 +3183,7 @@ route:
     /// Modelo de pago con precios, contexto y tool-calling explícitos.
     fn paid_entry(id: &str, prompt: &str, completion: &str, context_length: u32) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -2781,7 +3217,7 @@ route:
 
     /// Modelo de pago barato (`blend` 0.04).
     fn paid_cheap() -> ModelEntry {
-        paid_entry("acme/flash-a", "0.04", "0.04", 8_000)
+        paid_entry("acme/flash-a", "0.04", "0.04", 200_000)
     }
 
     /// Modelo de pago caro (`blend` 0.1).
@@ -2799,8 +3235,8 @@ route:
             vec![paid_expensive(), paid_cheap()],
         );
 
-        let first = registry.expand(0, 0).await;
-        let second = registry.expand(0, 0).await;
+        let first = registry.expand(0, 0, None).await;
+        let second = registry.expand(0, 0, None).await;
 
         assert_eq!(
             first,
@@ -2825,7 +3261,7 @@ route:
         );
 
         assert!(
-            registry.expand(0, 0).await.is_empty(),
+            registry.expand(0, 0, None).await.is_empty(),
             "un patrón huérfano no aporta candidatos"
         );
     }
@@ -2841,7 +3277,7 @@ route:
         );
 
         assert!(
-            registry.expand(0, 0).await.is_empty(),
+            registry.expand(0, 0, None).await.is_empty(),
             "sin lista curada no hay candidatos de pago"
         );
     }
@@ -2856,7 +3292,7 @@ route:
             vec![paid_expensive(), paid_cheap()],
         );
 
-        let order = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
 
         assert_eq!(
             order[0], "acme/flash-a",
@@ -2874,7 +3310,7 @@ route:
             &paid_discovery("          reselect_interval_ms: 600000\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         // Refresco del catálogo: `B` pasa a ser un 30 % más barato que `A`.
         registry
@@ -2885,7 +3321,7 @@ route:
                 paid_entry("acme/flash-b", "0.028", "0.028", 128_000),
             ]);
 
-        let order = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
 
         assert_eq!(
             order[0], "acme/flash-a",
@@ -2906,7 +3342,7 @@ route:
             &paid_discovery("          reselect_interval_ms: 50\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         registry
             .catalog(PAID_BASE)
@@ -2917,7 +3353,7 @@ route:
             ]);
         tokio::time::sleep(Duration::from_millis(90)).await;
 
-        let order = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
 
         assert_eq!(
             order[0], "acme/flash-b",
@@ -2935,7 +3371,7 @@ route:
             &paid_discovery("          reselect_interval_ms: 50\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         registry
             .catalog(PAID_BASE)
@@ -2946,7 +3382,7 @@ route:
             ]);
         tokio::time::sleep(Duration::from_millis(90)).await;
 
-        let order = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
 
         assert_eq!(
             order[0], "acme/flash-a",
@@ -2963,13 +3399,13 @@ route:
             &paid_discovery("          reselect_interval_ms: 600000\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         registry
             .blacklist()
             .mark("acme/flash-a", Duration::from_secs(60));
 
-        let order = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
 
         assert_eq!(
             order,
@@ -2987,19 +3423,336 @@ route:
             &paid_discovery("          reselect_interval_ms: 600000\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         registry
             .catalog(PAID_BASE)
             .expect("caché del backend de pago")
             .seed(vec![paid_expensive()]);
 
-        let order = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
 
         assert_eq!(
             order,
             vec!["acme/flash-b".to_owned()],
             "si el pegajoso sale del catálogo se pasa de inmediato al más barato"
+        );
+    }
+
+    /// Scenario: `blend_of` aplica el markup del backend al blend crudo.
+    #[test]
+    fn blend_of_applies_markup_of_its_backend() {
+        // Blend crudo 0.4375 (0.75·0.5 + 0.25·0.25).
+        let catalog = vec![paid_entry("acme/flash-a", "0.5", "0.25", 200_000)];
+
+        assert_eq!(blend_of(&catalog, "acme/flash-a", 0.0), 0.4375);
+
+        let effective = blend_of(&catalog, "acme/flash-a", 0.20);
+        assert!(
+            (effective - 0.525).abs() < 1e-12,
+            "blend crudo 0.4375 con markup 0.20 ⇒ 0.525; obtenido {effective}"
+        );
+    }
+
+    /// Scenario: la reselección compara blends efectivos de cada backend. El
+    /// actual (OpenRouter, crudo 1.0, efectivo 1.2) sale más caro que el
+    /// candidato (CheaperInference, crudo 1.1, efectivo 1.1), al revés que
+    /// con los blends crudos.
+    ///
+    /// Nota: la mejora efectiva (1.2→1.1) es ≈8.3 %, por debajo del
+    /// `min_price_delta` por defecto (0.20), así que la decisión de cambiar
+    /// sigue sujeta a la histéresis habitual; lo que fija este test es la
+    /// base de comparación (efectiva) frente a la cruda.
+    #[test]
+    fn reselect_compares_effective_blends() {
+        let catalog = vec![
+            paid_entry("acme/openrouter-model", "1.0", "1.0", 200_000),
+            paid_entry("acme/cheaper-model", "1.1", "1.1", 200_000),
+        ];
+        let current_effective = blend_of(&catalog, "acme/openrouter-model", 0.20);
+        let candidate_effective = blend_of(&catalog, "acme/cheaper-model", 0.0);
+        assert!(
+            (current_effective - 1.2).abs() < 1e-12,
+            "actual OpenRouter: crudo 1.0 × 1.2 = 1.2; obtenido {current_effective}"
+        );
+        assert!(
+            (candidate_effective - 1.1).abs() < 1e-9,
+            "candidato sin markup: crudo 1.1; obtenido {candidate_effective}"
+        );
+
+        let improvement = relative_price_improvement(current_effective, candidate_effective);
+        let raw_improvement = relative_price_improvement(1.0, 1.1);
+
+        assert!(
+            candidate_effective < current_effective,
+            "en coste efectivo el candidato es más barato ({candidate_effective} < {current_effective})"
+        );
+        assert!(
+            improvement > 0.0,
+            "mejora efectiva positiva frente a min_price_delta: {improvement}"
+        );
+        assert!(
+            improvement > raw_improvement,
+            "con blends crudos el candidato parece más caro (mejora {raw_improvement}); \
+             con efectivos la mejora es {improvement}"
+        );
+    }
+
+    /// Entrada de pago de un grupo canónico (issue #97): `paid_entry` con
+    /// `canonical_slug` y parámetros explícitos (el gate lee
+    /// `supported_parameters` vía `CandidateFeatures::from_openrouter`).
+    fn paid_group_entry(
+        id: &str,
+        slug: &str,
+        params: &[&str],
+        prompt: &str,
+        completion: &str,
+        context_length: u32,
+    ) -> ModelEntry {
+        ModelEntry {
+            canonical_slug: Some(slug.to_owned()),
+            supported_parameters: Some(params.iter().map(|p| (*p).to_owned()).collect()),
+            ..paid_entry(id, prompt, completion, context_length)
+        }
+    }
+
+    /// Issue #97 (RED): si el representante canónico está en blacklist, el
+    /// grupo debe sobrevivir representado por el alias sano.
+    #[tokio::test]
+    async fn paid_group_survives_when_canonical_representative_blacklisted() {
+        let _guard = blacklist_gauge_guard();
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let registry = paid_registry(
+            PAID_BASE,
+            "          allow: [\"acme/*\"]\n",
+            vec![canonical, alias],
+        );
+        registry
+            .blacklist()
+            .mark("acme/flash", Duration::from_secs(60));
+
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash-latest".to_owned()],
+            "el grupo sobrevive con el alias no canónico cuando el canónico está en blacklist"
+        );
+    }
+
+    /// Issue #97 (RED): el sticky solo manda si sobrevive; si está en
+    /// blacklist, el grupo sobrevive con el canónico.
+    #[tokio::test]
+    async fn paid_group_survives_when_sticky_blacklisted() {
+        let _guard = blacklist_gauge_guard();
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let registry = paid_registry(
+            PAID_BASE,
+            "          allow: [\"acme/*\"]\n",
+            vec![alias.clone()],
+        );
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash-latest".to_owned()],
+            "con solo el alias en catálogo queda como selección pegajosa"
+        );
+
+        registry
+            .catalog(PAID_BASE)
+            .expect("caché del backend de pago")
+            .seed(vec![canonical, alias]);
+        registry
+            .blacklist()
+            .mark("acme/flash-latest", Duration::from_secs(60));
+
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash".to_owned()],
+            "con el sticky en blacklist el grupo sobrevive representado por el canónico"
+        );
+    }
+
+    /// Issue #97 (RED): si el gate excluye al representante (sin `reasoning`
+    /// declarado con `capabilities: [reasoning]`), el grupo sobrevive con el
+    /// alias que sí pasa el gate.
+    #[tokio::test]
+    async fn paid_group_survives_when_representative_excluded_by_gate() {
+        let _guard = blacklist_gauge_guard();
+        let discovery = "          allow: [\"acme/*\"]\n          eligibility:\n            capabilities: [reasoning]\n            min_context: 128000\n";
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice", "reasoning"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let registry = paid_registry(PAID_BASE, discovery, vec![canonical, alias]);
+
+        assert_eq!(
+            registry.expand(0, 0, None).await,
+            vec!["acme/flash-latest".to_owned()],
+            "el grupo sobrevive con el alias que pasa el gate cuando el representante queda excluido"
+        );
+    }
+
+    /// Issue #97 (regresión): con todos los alias en blacklist el grupo no
+    /// aparece (comportamiento actual, sin cambios).
+    #[tokio::test]
+    async fn paid_group_absent_when_all_aliases_blocked() {
+        let _guard = blacklist_gauge_guard();
+        let canonical = paid_group_entry(
+            "acme/flash",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.03",
+            "0.03",
+            200_000,
+        );
+        let alias = paid_group_entry(
+            "acme/flash-latest",
+            "acme/flash",
+            &["tools", "tool_choice"],
+            "0.04",
+            "0.04",
+            200_000,
+        );
+        let registry = paid_registry(
+            PAID_BASE,
+            "          allow: [\"acme/*\"]\n",
+            vec![canonical, alias],
+        );
+        registry
+            .blacklist()
+            .mark("acme/flash", Duration::from_secs(60));
+        registry
+            .blacklist()
+            .mark("acme/flash-latest", Duration::from_secs(60));
+
+        assert!(
+            registry.expand(0, 0, None).await.is_empty(),
+            "con todos los alias bloqueados el grupo no aparece"
+        );
+    }
+
+    /// Scenario: `expand_paid` (flujo real del registry) usa blends efectivos.
+    ///
+    /// Alcance honesto: dentro de `expand_paid` la comparación es por entrada
+    /// de backend (un único catálogo/markup por llamada), así que la inversión
+    /// cross-proveedor (crudo menor pero efectivo mayor) no es alcanzable aquí
+    /// sin refactor; esa comparación por lados la fijan
+    /// `reselect_compares_effective_blends` y los tests de arbitraje en
+    /// `providers`. Este test ejercita el flujo real con un backend
+    /// `openrouter_paid` con `cost_markup: 0.20`: el blend guardado en la
+    /// selección pegajosa es el efectivo (`×1.2`, no el crudo) y, pasado el
+    /// intervalo con `min_price_delta: 0.0`, la reselección cambia al modelo
+    /// ahora más barato en términos efectivos.
+    #[tokio::test]
+    async fn paid_reselection_uses_effective_blend() {
+        let _guard = blacklist_gauge_guard();
+        let yaml = format!(
+            r#"
+route:
+  - name: paid-unit
+    backend:
+      - kind: openrouter_paid
+        cost_markup: 0.20
+        profile: code
+        base_url: "{PAID_BASE}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          allow: ["acme/flash-*"]
+          reselect_interval_ms: 50
+          min_price_delta: 0.0
+"#
+        );
+        let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+        let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+        registry
+            .catalog(PAID_BASE)
+            .expect("caché del backend de pago")
+            .seed(vec![
+                paid_entry("acme/flash-a", "1.0", "1.0", 200_000),
+                paid_entry("acme/flash-b", "1.1", "1.1", 200_000),
+            ]);
+
+        let first = registry.expand(0, 0, None).await;
+        assert_eq!(first[0], "acme/flash-a", "el más barato (crudo y efectivo)");
+        let stored = registry
+            .paid_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(0, 0))
+            .cloned()
+            .expect("selección pegajosa tras la primera expansión");
+        assert!(
+            (stored.blend - 1.2).abs() < 1e-12,
+            "el blend guardado es el efectivo 1.0 × 1.2 = 1.2, no el crudo; obtenido {}",
+            stored.blend
+        );
+
+        // Refresco: `b` pasa a crudo 0.9 (efectivo 1.08 < 1.2 de `a`).
+        registry
+            .catalog(PAID_BASE)
+            .expect("caché del backend de pago")
+            .seed(vec![
+                paid_entry("acme/flash-a", "1.0", "1.0", 200_000),
+                paid_entry("acme/flash-b", "0.9", "0.9", 200_000),
+            ]);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        let second = registry.expand(0, 0, None).await;
+        assert_eq!(
+            second[0], "acme/flash-b",
+            "pasado el intervalo y con min_price_delta 0, releva el más barato efectivo"
+        );
+        let stored = registry
+            .paid_selections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(0, 0))
+            .cloned()
+            .expect("selección pegajosa tras la reselección");
+        assert!(
+            (stored.blend - 1.08).abs() < 1e-9,
+            "el nuevo blend guardado es el efectivo 0.9 × 1.2 = 1.08; obtenido {}",
+            stored.blend
         );
     }
 
@@ -3061,11 +3814,11 @@ route:
         );
 
         assert_eq!(
-            registry.expand(0, 0).await,
+            registry.expand(0, 0, None).await,
             vec!["acme/flash-a".to_owned()],
             "el patrón con coincidencias aporta su candidato"
         );
-        let _ = registry.expand(0, 0).await;
+        let _ = registry.expand(0, 0, None).await;
 
         let warnings = events.lock().expect("lock captured warnings").clone();
         let unmatched: Vec<&String> = warnings
@@ -3091,8 +3844,8 @@ route:
         let (events, _capture) = capture_warnings();
         let registry = paid_registry(PAID_BASE, &paid_discovery(""), vec![paid_cheap()]);
 
-        let order = registry.expand(0, 0).await;
-        let _ = registry.expand(0, 0).await;
+        let order = registry.expand(0, 0, None).await;
+        let _ = registry.expand(0, 0, None).await;
 
         assert_eq!(order, vec!["acme/flash-a".to_owned()]);
         assert!(
@@ -3158,6 +3911,7 @@ route:
     /// Modelo con precios crudos como `Value` (número o cadena, válido o no).
     fn raw_priced(id: &str, prompt: Value, completion: Value) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -3173,6 +3927,7 @@ route:
     /// Modelo presente en el catálogo sin campo `pricing`.
     fn unpriced_entry(id: &str) -> ModelEntry {
         ModelEntry {
+            canonical_slug: None,
             id: id.to_owned(),
             name: None,
             description: None,
@@ -3562,7 +4317,7 @@ route:
         let registry = paid_registry(
             PAID_BASE,
             &paid_discovery(""),
-            vec![paid_entry("acme/flash-a", "0.000002", "0.000008", 8_000)],
+            vec![paid_entry("acme/flash-a", "0.000002", "0.000008", 200_000)],
         );
 
         assert_eq!(
@@ -3760,7 +4515,7 @@ route:
             vec![paid_expensive(), paid_cheap()],
         );
 
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
 
         let logs = captured.lock().expect("lock captured ledger logs").clone();
         let selection = logs
@@ -3792,7 +4547,7 @@ route:
             &paid_discovery("          reselect_interval_ms: 50\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         // Refresco del catálogo: `B` pasa a ser un 30 % más barato que `A`.
         registry
@@ -3804,7 +4559,7 @@ route:
             ]);
         tokio::time::sleep(Duration::from_millis(90)).await;
 
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
 
         let logs = captured.lock().expect("lock captured ledger logs").clone();
         let selection = logs
@@ -3831,13 +4586,13 @@ route:
             &paid_discovery("          reselect_interval_ms: 600000\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         registry
             .blacklist()
             .mark("acme/flash-a", Duration::from_secs(60));
 
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
 
         let logs = captured.lock().expect("lock captured ledger logs").clone();
         let selection = logs
@@ -3864,14 +4619,14 @@ route:
             &paid_discovery("          reselect_interval_ms: 600000\n"),
             vec![paid_cheap(), paid_expensive()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         registry
             .catalog(PAID_BASE)
             .expect("caché del backend de pago")
             .seed(vec![paid_expensive()]);
 
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
 
         let logs = captured.lock().expect("lock captured ledger logs").clone();
         let selection = logs
@@ -3898,14 +4653,14 @@ route:
             &paid_discovery(""),
             vec![paid_expensive(), paid_cheap()],
         );
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         // Refresco con el mismo catálogo: el elegido no cambia.
         registry
             .catalog(PAID_BASE)
             .expect("caché del backend de pago")
             .seed(vec![paid_cheap(), paid_expensive()]);
-        assert_eq!(registry.expand(0, 0).await[0], "acme/flash-a");
+        assert_eq!(registry.expand(0, 0, None).await[0], "acme/flash-a");
 
         let logs = captured.lock().expect("lock captured ledger logs").clone();
         assert_eq!(
@@ -3976,7 +4731,7 @@ route:
         );
 
         // Primera expansión: selección inicial del más barato (0.04 USD/token).
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
         let text = metrics.render();
 
         let initial = ledger_line(
@@ -4019,7 +4774,7 @@ route:
         registry
             .blacklist()
             .mark("acme/flash-a", Duration::from_secs(60));
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
         let text = metrics.render();
 
         let failover = ledger_line(
@@ -4061,7 +4816,7 @@ route:
             PAID_BASE,
             &paid_discovery(""),
             vec![
-                paid_entry("acme/flash-a", "0.04", "0.08", 8_000),
+                paid_entry("acme/flash-a", "0.04", "0.08", 200_000),
                 paid_entry("acme/flash-b", "0.1", "0.2", 128_000),
             ],
         );
@@ -4115,12 +4870,12 @@ route:
 
         // Con selección pegajosa, un cambio de precio del catálogo **sin cambio
         // de selección** se refleja en el gauge al republicar el snapshot.
-        registry.expand(0, 0).await;
+        registry.expand(0, 0, None).await;
         registry
             .catalog(PAID_BASE)
             .expect("caché del backend de pago")
             .seed(vec![
-                paid_entry("acme/flash-a", "0.05", "0.08", 8_000),
+                paid_entry("acme/flash-a", "0.05", "0.08", 200_000),
                 paid_entry("acme/flash-b", "0.1", "0.2", 128_000),
             ]);
         registry.publish_price_gauges(PAID_BASE);
