@@ -1101,8 +1101,9 @@ fn known_prices(pin: f64, pout: f64) -> Option<(f64, f64)> {
 }
 
 /// Marca `model` (de un backend dinámico) en la blacklist global si su respuesta
-/// lo exige: `429`, `5xx`, un `403` en un backend de tier free (indisponibilidad
-/// regional) o presencia de un `Retry-After` **positivo**. El cooldown efectivo
+/// lo exige: `429`, `5xx`, un `403` o un `404` en un backend de tier free
+/// (indisponibilidad regional o modelo roto) o presencia de un `Retry-After`
+/// **positivo**. El cooldown efectivo
 /// es el mayor entre el configurado y el indicado por `Retry-After`, acotado a
 /// [`MAX_RETRY_AFTER`].
 ///
@@ -1822,12 +1823,12 @@ fn resolve_api_key_env(api_key_env: Option<&str>, backend_label: &str) -> Option
 /// (`429` o `5xx`); un `4xx` distinto de `429` no se reintenta.
 ///
 /// Para backends del tier free (`openrouter_free`), también se reintenta el
-/// `403` (Forbidden), ya que suele indicar indisponibilidad regional y no
-/// un error de autenticación.
+/// `403` (Forbidden) y el `404` (Not Found), ya que suele indicar indisponibilidad
+/// del modelo y no un error de autenticación.
 fn is_retryable(status: StatusCode, free_tier: bool) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
-        || (free_tier && status == StatusCode::FORBIDDEN)
+        || (free_tier && matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND))
 }
 
 /// Resultado del intento según el status de la respuesta del backend en la
@@ -4639,11 +4640,22 @@ route:
         assert!(!is_retryable(StatusCode::FORBIDDEN, false));
     }
 
-    /// Scenario: `is_retryable` returns `false` for 401/404 even when `free_tier == true`.
+    /// Scenario: `is_retryable` returns `true` for 404 when `free_tier == true`.
     #[test]
-    fn is_retryable_free_tier_other_4xx_returns_false() {
+    fn is_retryable_404_free_tier_returns_true() {
+        assert!(is_retryable(StatusCode::NOT_FOUND, true));
+    }
+
+    /// Scenario: `is_retryable` returns `false` for 404 when `free_tier == false`.
+    #[test]
+    fn is_retryable_404_paid_tier_returns_false() {
+        assert!(!is_retryable(StatusCode::NOT_FOUND, false));
+    }
+
+    /// Scenario: `is_retryable` returns `false` for 401 even when `free_tier == true`.
+    #[test]
+    fn is_retryable_401_free_tier_returns_false() {
         assert!(!is_retryable(StatusCode::UNAUTHORIZED, true));
-        assert!(!is_retryable(StatusCode::NOT_FOUND, true));
     }
 
     /// Scenario: existing retryable statuses still work regardless of `free_tier`.
