@@ -1,7 +1,7 @@
 # PLAN-034: Failover en 404 del tier free dinámico
 
 ## Estado
-**Pendiente** (2026-12-21).
+**Archivado** (2026-12-21) — implementado y fusionado en `development` vía PR #106 (squash `f0821ca`); issue #105 cerrado. Tests 620/0, clippy/fmt limpios, `@rust-reviewer` APROBADO. Change OpenSpec archivado.
 
 ## Issue de entrada
 - GitHub: #105 (`🐛 fix(routing): failover en 404 del tier free dinámico`)
