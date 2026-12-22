@@ -79,6 +79,36 @@ pub struct QualityGate {
     pub bypass: Vec<String>,
 }
 
+/// Bloque `free_quality_gate` para backends `openrouter_free` (change
+/// `add-free-gate-lite`). Suelo absoluto estático de `coding_agent_index`:
+/// lite a propósito (sin percentiles ni recálculo).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct FreeQualityGate {
+    /// Suelo duro de `coding_agent_index` (válido 0..=100).
+    #[serde(default = "default_free_min_index")]
+    pub min_index: u8,
+    /// Si `true`, los candidatos sin `coding_agent_index` se excluyen.
+    #[serde(default)]
+    pub exclude_unscored: bool,
+    /// Patrones glob que eximen SOLO del suelo de idx.
+    #[serde(default)]
+    pub bypass: Vec<String>,
+}
+
+fn default_free_min_index() -> u8 {
+    30
+}
+
+impl Default for FreeQualityGate {
+    fn default() -> Self {
+        Self {
+            min_index: default_free_min_index(),
+            exclude_unscored: false,
+            bypass: Vec::new(),
+        }
+    }
+}
+
 impl Default for QualityGate {
     fn default() -> Self {
         Self {
@@ -693,6 +723,10 @@ pub struct Discovery {
     /// con aviso de log). Cuando está ausente, el gate usa defaults y no filtra.
     #[serde(default)]
     pub quality_gate: QualityGate,
+    /// Bloque `free_quality_gate` para backends `openrouter_free`.
+    /// Se ignora en otros kinds. Ausente ⇒ defaults (30/false/[]).
+    #[serde(default)]
+    pub free_quality_gate: FreeQualityGate,
 }
 
 /// Reclasificaciones manuales aplicadas a la heurística de clasificación.

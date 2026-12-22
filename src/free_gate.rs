@@ -121,6 +121,12 @@ pub mod reasons {
     pub const PERSISTENT_BLACKLIST: &str = "persistent_blacklist";
     /// Modelo excluido por configuración (`discovery.overrides.exclude`).
     pub const CONFIG_EXCLUDE: &str = "config_exclude";
+    /// Puntuado con `coding_agent_index` bajo el suelo del gate lite.
+    pub const QUALITY_INDEX: &str = "quality_index";
+    /// Sin `coding_agent_index` con `exclude_unscored: true`.
+    pub const UNSCORED: &str = "unscored";
+    /// Escalera anti-desierto del gate lite admitió excluidos.
+    pub const QUALITY_GATE_RELAXED: &str = "quality_gate_relaxed";
 }
 
 /// Devuelve `true` si `id` está en la lista de exclusión por configuración.
@@ -287,6 +293,30 @@ pub fn order_by_preference(
             .then(left.2.cmp(&right.2))
     });
     keyed.into_iter().map(|(_, _, _, model)| model).collect()
+}
+
+/// Resultado de aplicar el gate de calidad lite (change `add-free-gate-lite`).
+#[derive(Debug, Default)]
+pub struct QualityGateOutcome {
+    /// Elegibles en el orden final: puntuados por idx descendente y, a
+    /// igualdad de idx, el orden de entrada (preferencias); no puntuados al final.
+    pub kept: Vec<crate::discovery::ModelEntry>,
+    /// Excluidos como `(id, reason)` para las métricas.
+    pub excluded: Vec<(String, &'static str)>,
+    /// `true` si la escalera anti-desierto admitió excluidos (pool vacío).
+    pub relaxed: bool,
+}
+
+/// Aplica el suelo de idx + ordenación por idx descendente del gate lite.
+///
+/// `models` llega ya ordenado por `order_by_preference` (ordenación estable).
+/// Semántica completa en «Gate de calidad lite del tier free»
+/// (`openspec/changes/add-free-gate-lite/specs/gateway/spec.md`).
+pub fn apply_free_quality_gate(
+    models: &[crate::discovery::ModelEntry],
+    gate: &crate::config::FreeQualityGate,
+) -> QualityGateOutcome {
+    todo!("FASE GREEN: add-free-gate-lite")
 }
 
 #[cfg(test)]
