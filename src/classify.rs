@@ -220,6 +220,72 @@ fn price_value(value: Option<&Value>) -> f64 {
     }
 }
 
+/// Motivo de decisión del gate de calidad paid, usado como label `reason` en métricas.
+///
+/// Los valores son el contrato de observabilidad del gate (spec + métricas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidGateReason {
+    /// Admisible (pasó el gate sin bypass ni relajación especial).
+    Eligible,
+    /// Índice `coding_agent_index` por debajo del suelo efectivo.
+    QualityIndex,
+    /// Blend efectivo por encima del techo efectivo.
+    BlendCap,
+    /// Sin `coding_agent_index` y `exclude_unscored: true` (sin bypass).
+    Unscored,
+    /// Admitido por bypass (exime idx/unscored; el blend ya pasó).
+    QualityGateBypass,
+    /// Admitido por relajación de la escalera anti-desierto.
+    QualityGateRelaxed,
+    /// Excluido por `discovery.overrides.exclude` (precedencia máxima).
+    ExcludeOverride,
+}
+
+impl PaidGateReason {
+    /// Etiqueta estable para métricas/logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eligible => "eligible",
+            Self::QualityIndex => "quality_index",
+            Self::BlendCap => "blend_cap",
+            Self::Unscored => "unscored",
+            Self::QualityGateBypass => "quality_gate_bypass",
+            Self::QualityGateRelaxed => "quality_gate_relaxed",
+            Self::ExcludeOverride => "exclude_override",
+        }
+    }
+
+    /// `true` si el modelo queda excluido por el gate.
+    pub const fn is_exclusion(self) -> bool {
+        matches!(
+            self,
+            Self::QualityIndex | Self::BlendCap | Self::Unscored | Self::ExcludeOverride
+        )
+    }
+}
+
+/// Decisión del gate para un modelo evaluado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaidGateDecision {
+    /// Identificador del modelo.
+    pub model_id: String,
+    /// Motivo de la decisión.
+    pub reason: PaidGateReason,
+}
+
+/// Resultado detallado de `classify_paid`: orden final + decisiones por modelo.
+#[derive(Debug, Clone)]
+pub struct PaidGateOutcome {
+    /// Identificadores ordenados (blend asc, ctx desc, id asc).
+    pub ordered: Vec<String>,
+    /// Decisiones por modelo (excluidos por override + evaluados por gate).
+    pub decisions: Vec<PaidGateDecision>,
+    /// `true` si el gate quedó inactivo por ausencia total de puntuaciones.
+    pub gate_inactive: bool,
+    /// Paso de escalera aplicado (0 = sin relajación). 1/2/3 = relajado.
+    pub ladder_step: u8,
+}
+
 /// Clasifica `models` como candidatos de pago según el `context`.
 ///
 /// Elegibilidad base (todos los candidatos): precio>0, tools+tool_choice, `min_context`,
@@ -229,12 +295,14 @@ fn price_value(value: Option<&Value>) -> f64 {
 /// Gate de calidad (`quality_gate`):
 /// - P25 sobre índices `coding_agent_index` de candidatos puntuados REGULARES
 ///   (excluye `:free`/`:batch`/`:tee`/`~`).
+/// - Techo de blend = clamp(P25 de blends efectivos de esa misma población,
+///   `blend.min_absolute`, `blend.max_absolute`) (misma población que el P25 de idx).
 /// - `exclude_unscored` (default true): sin índice => fuera (`unscored`), salvo
 ///   bypass por glob en `quality_gate.bypass` (`quality_gate_bypass`). El bypass
 ///   exime de idx+unscored, PERO el techo de blend SIEMPRE aplica.
 /// - Índice fuera de `[min_absolute, max_absolute]` => fuera (`quality_index`).
 /// - Blend efectivo (`0.75*prompt + 0.25*completion`, con `cost_markup`) por encima
-///   del techo `blend.max_absolute` => fuera (`blend_cap`).
+///   del techo efectivo => fuera (`blend_cap`).
 /// - Escalera anti-desierto si el pool queda vacío: ① suelo->min_absolute ② techo->max_absolute
 ///   ③ admitir sin-puntuar más barato. Nunca vacía si hay candidatos estructurales.
 /// - Degradación: catálogo sin NINGÚN `coding_agent_index` => gate inactivo (no filtra
@@ -242,60 +310,127 @@ fn price_value(value: Option<&Value>) -> f64 {
 ///
 /// Orden final: blend asc, desempate ctx desc, id asc.
 pub fn classify_paid(models: &[ModelEntry], context: PaidContext<'_>) -> Vec<String> {
+    classify_paid_detailed(models, context).ordered
+}
+
+/// Versión detallada de [`classify_paid`] que expone las decisiones por modelo
+/// para métricas de exclusión (`reason`) y observabilidad del gate.
+pub fn classify_paid_detailed(models: &[ModelEntry], context: PaidContext<'_>) -> PaidGateOutcome {
     let quality_gate = context.quality_gate;
     let overrides = context.overrides;
     let cost_markup = context.cost_markup;
     let min_context = context.min_context;
 
-    // Base structural eligibility (exclude_override always wins).
+    let mut decisions: Vec<PaidGateDecision> = Vec::new();
+
+    // Exclude-override tiene precedencia máxima: se registra aunque no pase el filtro estructural.
+    for model in models {
+        if is_excluded_override(model, overrides) {
+            decisions.push(PaidGateDecision {
+                model_id: model.id.clone(),
+                reason: PaidGateReason::ExcludeOverride,
+            });
+        }
+    }
+
+    // Base structural eligibility (exclude_override already handled above).
     let base: Vec<&ModelEntry> = models
         .iter()
         .filter(|model| is_paid_structurally_eligible(model, min_context, overrides))
         .collect();
 
     if base.is_empty() {
-        return Vec::new();
+        return PaidGateOutcome {
+            ordered: Vec::new(),
+            decisions,
+            gate_inactive: false,
+            ladder_step: 0,
+        };
     }
 
     // P25 over scored REGULAR candidates (exclude :free/:batch/:tee/~).
-    let mut regular_indices: Vec<u8> = base
-        .iter()
-        .filter(|m| is_regular_for_p25(&m.id))
-        .filter_map(|m| m.coding_agent_index())
-        .collect();
+    // Same population for index and blend (spec): scored regular candidates.
+    let mut regular_indices: Vec<u8> = Vec::new();
+    let mut regular_blends: Vec<f64> = Vec::new();
+    for m in &base {
+        if is_regular_for_p25(&m.id)
+            && let Some(idx) = m.coding_agent_index()
+        {
+            regular_indices.push(idx);
+            let raw = m.pricing.as_ref().map_or(0.0, blend_price);
+            regular_blends.push(raw * (1.0 + cost_markup));
+        }
+    }
     regular_indices.sort_unstable();
+    regular_blends.sort_by(f64::total_cmp);
     let gate_active = !regular_indices.is_empty();
-    let p25 = if gate_active {
-        percentile25(&regular_indices)
-    } else {
-        0
-    };
-    let index_floor = p25.clamp(
+
+    // If gate inactive (no scores at all), return all structurally eligible ordered by blend.
+    // No idx/blend filtering and no ladder/relaxation metrics.
+    if !gate_active {
+        return PaidGateOutcome {
+            ordered: sort_by_blend(base, cost_markup),
+            decisions,
+            gate_inactive: true,
+            ladder_step: 0,
+        };
+    }
+
+    let p25_idx = percentile25(&regular_indices);
+    let index_floor = p25_idx.clamp(
         quality_gate.index.min_absolute,
         quality_gate.index.max_absolute,
     );
-    let blend_ceiling_raw = quality_gate.blend.max_absolute;
-
-    // If gate inactive (no scores at all), return all structurally eligible ordered by blend.
-    if !gate_active {
-        return sort_by_blend(base, cost_markup);
-    }
+    let p25_blend = percentile25_f64(&regular_blends);
+    let blend_ceiling = p25_blend.clamp(
+        quality_gate.blend.min_absolute,
+        quality_gate.blend.max_absolute,
+    );
 
     // Apply gate with anti-desert ladder.
-    let mut excluded_override: Vec<&ModelEntry> = models
-        .iter()
-        .filter(|model| is_excluded_override(model, overrides))
-        .collect();
-    let _ = &mut excluded_override; // only for clarity; not used further
-
-    let admitted = apply_gate_with_ladder(
+    let (admitted, ladder_step) = apply_gate_with_ladder_detailed(
         &base,
         quality_gate,
         cost_markup,
         index_floor,
-        blend_ceiling_raw,
+        blend_ceiling,
     );
-    sort_by_blend(admitted, cost_markup)
+
+    // Record decisions for structurally-eligible models based on the final applied step.
+    let (final_floor, final_ceiling, admit_unscored) =
+        ladder_params(quality_gate, index_floor, blend_ceiling, ladder_step);
+    for model in &base {
+        let reason = gate_reason_for_model(
+            model,
+            quality_gate,
+            cost_markup,
+            final_floor,
+            final_ceiling,
+            admit_unscored,
+            ladder_step,
+        );
+        // Solo registramos motivos señalados (exclusiones, bypass, relajación).
+        // Los elegibles "normales" no generan ruido de cardinalidad.
+        if reason != PaidGateReason::Eligible {
+            decisions.push(PaidGateDecision {
+                model_id: model.id.clone(),
+                reason,
+            });
+        }
+    }
+
+    PaidGateOutcome {
+        ordered: sort_by_blend(admitted, cost_markup),
+        decisions,
+        gate_inactive: false,
+        ladder_step: match ladder_step {
+            LadderStep::Step0 => 0,
+            LadderStep::Step1 => 1,
+            LadderStep::Step2 => 2,
+            LadderStep::Step3 => 3,
+            LadderStep::StepNone => 4,
+        },
+    }
 }
 
 fn is_excluded_override(model: &ModelEntry, overrides: Option<&ClassifyOverrides>) -> bool {
@@ -317,6 +452,190 @@ fn percentile25(sorted: &[u8]) -> u8 {
     // P25: index = floor(0.25 * (n-1)) (nearest-rank style, stable enough for this use)
     let idx = ((sorted.len() - 1) as f64 * 0.25).floor() as usize;
     sorted[idx]
+}
+
+/// P25 para blends (f64) sobre la misma población que el índice.
+/// Devuelve 0.0 si no hay muestras.
+fn percentile25_f64(sorted: &[f64]) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * 0.25).floor() as usize;
+    sorted[idx]
+}
+
+/// Resultado del ladder de gate de pago (qué paso se aplicó).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LadderStep {
+    Step0,    // Full gate (no relajación)
+    Step1,    // Suelo relajado a min_absolute
+    Step2,    // Techo relajado a max_absolute
+    Step3,    // Admitir sin-puntuar más barato
+    StepNone, // Sin gate activo (inactivo)
+}
+
+/// Aplica la escalera anti-desierto y devuelve (admitidos, step).
+///
+/// A diferencia del `apply_gate_with_ladder` original, esta versión usa los
+/// umbrales `index_floor` y `blend_ceiling` ya computados (clamp sobre P25),
+/// y registra el paso aplicado para que el caller pueda informar `reason`.
+fn apply_gate_with_ladder_detailed<'a>(
+    base: &[&'a ModelEntry],
+    quality_gate: &crate::config::QualityGate,
+    cost_markup: f64,
+    index_floor: u8,
+    blend_ceiling: f64,
+) -> (Vec<&'a ModelEntry>, LadderStep) {
+    // Ladder step 0: full gate (floor=index_floor, ceiling=blend_ceiling)
+    let step0 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        index_floor,
+        blend_ceiling,
+        false,
+    );
+    if !step0.is_empty() {
+        return (step0, LadderStep::Step0);
+    }
+    // Step 1: floor -> min_absolute
+    let step1 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        quality_gate.index.min_absolute,
+        blend_ceiling,
+        false,
+    );
+    if !step1.is_empty() {
+        return (step1, LadderStep::Step1);
+    }
+    // Step 2: ceiling -> max_absolute
+    let step2 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        quality_gate.index.min_absolute,
+        quality_gate.blend.max_absolute,
+        false,
+    );
+    if !step2.is_empty() {
+        return (step2, LadderStep::Step2);
+    }
+    // Step 3: admit unscored cheapest (structurally eligible) — subject to blend cap
+    let step3 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        quality_gate.index.min_absolute,
+        quality_gate.blend.max_absolute,
+        true,
+    );
+    if !step3.is_empty() {
+        return (step3, LadderStep::Step3);
+    }
+    // Absolute last resort: return structurally eligible (never empty if base not empty).
+    (base.to_vec(), LadderStep::StepNone)
+}
+
+/// Parámetros finales del gate según el paso de escalera aplicado.
+///
+/// Devuelve (effective_floor, effective_ceiling, admit_unscored_flag) que el
+/// caller usa para etiquetar razones por modelo.
+fn ladder_params(
+    quality_gate: &crate::config::QualityGate,
+    index_floor: u8,
+    blend_ceiling: f64,
+    ladder_step: LadderStep,
+) -> (u8, f64, bool) {
+    match ladder_step {
+        LadderStep::Step0 => (index_floor, blend_ceiling, quality_gate.exclude_unscored),
+        LadderStep::Step1 => (
+            quality_gate.index.min_absolute,
+            blend_ceiling,
+            quality_gate.exclude_unscored,
+        ),
+        LadderStep::Step2 => (
+            quality_gate.index.min_absolute,
+            quality_gate.blend.max_absolute,
+            quality_gate.exclude_unscored,
+        ),
+        LadderStep::Step3 => (
+            quality_gate.index.min_absolute,
+            quality_gate.blend.max_absolute,
+            true,
+        ),
+        LadderStep::StepNone => (index_floor, blend_ceiling, quality_gate.exclude_unscored),
+    }
+}
+
+/// Motivo de decisión del gate para un modelo individual.
+///
+/// Se usa después de haber determinado los parámetros finales (floor/ceiling/admit_unscored)
+/// y el paso de escalera. Solo devuelve razones "no elegible" o bypass/relaxed;
+/// si el modelo es admisible ordinario se devuelve `Eligible`.
+fn gate_reason_for_model(
+    model: &ModelEntry,
+    quality_gate: &crate::config::QualityGate,
+    cost_markup: f64,
+    final_floor: u8,
+    final_ceiling: f64,
+    admit_unscored: bool,
+    ladder_step: LadderStep,
+) -> PaidGateReason {
+    let bypass = is_bypass(&model.id, quality_gate);
+    let idx = model.coding_agent_index();
+    // Exclude-override already handled before calling this; assume not overridden.
+
+    // Si hay bypass: exime idx+unscored pero blend cap SIEMPRE aplica.
+    if bypass {
+        // blend siempre se chequea
+        let raw = model.pricing.as_ref().map_or(0.0, blend_price);
+        let effective = raw * (1.0 + cost_markup);
+        if effective > final_ceiling {
+            return PaidGateReason::BlendCap;
+        }
+        // blend OK, bypass exime idx y unscored
+        return PaidGateReason::QualityGateBypass;
+    }
+
+    // Sin bypass: lógica normal
+    if idx.is_none() {
+        if admit_unscored {
+            // Step 3 o exclude_unscored=false: admitir si blend OK
+            let raw = model.pricing.as_ref().map_or(0.0, blend_price);
+            let effective = raw * (1.0 + cost_markup);
+            if effective > final_ceiling {
+                return PaidGateReason::BlendCap;
+            }
+            return PaidGateReason::Eligible;
+        }
+        if quality_gate.exclude_unscored {
+            return PaidGateReason::Unscored;
+        }
+        // exclude_unscored=false y no index: admitir si blend OK (cae aquí)
+        let raw = model.pricing.as_ref().map_or(0.0, blend_price);
+        let effective = raw * (1.0 + cost_markup);
+        if effective > final_ceiling {
+            return PaidGateReason::BlendCap;
+        }
+        if !matches!(ladder_step, LadderStep::Step0) {
+            return PaidGateReason::QualityGateRelaxed;
+        }
+        return PaidGateReason::Eligible;
+    }
+
+    // Scored: índice presente
+    if !index_ok(idx.unwrap(), final_floor) {
+        return PaidGateReason::QualityIndex;
+    }
+    // blend cap siempre aplica (incluso bypass)
+    let raw = model.pricing.as_ref().map_or(0.0, blend_price);
+    let effective = raw * (1.0 + cost_markup);
+    if effective > final_ceiling {
+        return PaidGateReason::BlendCap;
+    }
+    PaidGateReason::Eligible
 }
 
 fn is_paid_structurally_eligible(
@@ -360,68 +679,6 @@ fn blend_ok(model: &ModelEntry, cost_markup: f64, blend_ceiling: f64) -> bool {
 
 fn index_ok(index: u8, floor: u8) -> bool {
     index >= floor
-}
-
-fn apply_gate_with_ladder<'a>(
-    base: &[&'a ModelEntry],
-    quality_gate: &crate::config::QualityGate,
-    cost_markup: f64,
-    index_floor: u8,
-    blend_ceiling_raw: f64,
-) -> Vec<&'a ModelEntry> {
-    // Ladder step 0: full gate (floor=index_floor, ceiling=blend_ceiling_raw)
-    let step0 = filter_gate(
-        base,
-        quality_gate,
-        cost_markup,
-        index_floor,
-        blend_ceiling_raw,
-        false,
-    );
-    if !step0.is_empty() {
-        return step0;
-    }
-    // Step 1: floor -> min_absolute
-    let step1 = filter_gate(
-        base,
-        quality_gate,
-        cost_markup,
-        quality_gate.index.min_absolute,
-        blend_ceiling_raw,
-        false,
-    );
-    if !step1.is_empty() {
-        return step1;
-    }
-    // Step 2: ceiling -> max_absolute
-    let step2 = filter_gate(
-        base,
-        quality_gate,
-        cost_markup,
-        quality_gate.index.min_absolute,
-        quality_gate.blend.max_absolute,
-        false,
-    );
-    if !step2.is_empty() {
-        return step2;
-    }
-    // Step 3: admit unscored cheapest (structurally eligible) — still subject to blend cap? spec says
-    // "admitir sin-puntuar más barato" and "nunca vacía si hay candidatos estructurales".
-    // Bypass/structural still must respect blend cap per spec; but to avoid empty pool admit
-    // unscored that pass blend cap at max_absolute.
-    let step3 = filter_gate(
-        base,
-        quality_gate,
-        cost_markup,
-        quality_gate.index.min_absolute,
-        quality_gate.blend.max_absolute,
-        true,
-    );
-    if !step3.is_empty() {
-        return step3;
-    }
-    // Absolute last resort: return structurally eligible (never empty if base not empty).
-    base.to_vec()
 }
 
 fn filter_gate<'a>(
@@ -1379,6 +1636,207 @@ mod tests {
             capture.errors().is_empty(),
             "un patrón sin coincidencias no es un error: {:?}",
             capture.errors()
+        );
+    }
+
+    fn paid_scored(id: &str, prompt: &str, completion: &str, ctx: u32, idx: u8) -> ModelEntry {
+        ModelEntry {
+            canonical_slug: None,
+            id: id.to_owned(),
+            name: None,
+            description: None,
+            context_length: Some(ctx),
+            pricing: Some(Pricing {
+                prompt: Some(json!(prompt)),
+                completion: Some(json!(completion)),
+            }),
+            supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            benchmarks: Some(crate::discovery::Benchmarks {
+                artificial_analysis: Some(crate::discovery::ArtificialAnalysis {
+                    coding_agent_index: Some(idx),
+                }),
+            }),
+        }
+    }
+
+    fn gate_cfg() -> crate::config::QualityGate {
+        crate::config::QualityGate::default()
+    }
+
+    /// (a) Techo de blend = clamp(P25 de blends de candidatos puntuados regulares, min, max).
+    /// Un modelo con blend entre P25 y max_absolute queda excluido con reason=blend_cap.
+    #[test]
+    fn paid_gate_blend_ceiling_uses_p25_of_regular_scored() {
+        // Población regular puntuada: 4 modelos baratos (blend 0.10) + 1 caro (blend 0.30).
+        // P25(blends) = 0.10 => techo efectivo = clamp(0.10, 0.05, 0.50) = 0.10.
+        // El modelo caro (0.30) está entre P25(0.10) y max_absolute(0.50) => excluido blend_cap.
+        let models = vec![
+            paid_scored("p/cheap1", "0.10", "0.10", 100_000, 50), // blend 0.10
+            paid_scored("p/cheap2", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap3", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap4", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/mid", "0.30", "0.30", 100_000, 50), // blend 0.30 > P25(0.10)
+        ];
+        let outcome = crate::classify::classify_paid_detailed(
+            &models,
+            PaidContext::new(None, &gate_cfg(), None),
+        );
+        assert!(
+            !outcome.ordered.contains(&"p/mid".to_owned()),
+            "mid (blend 0.30) debe quedar fuera por blend_cap cuando P25=0.10: {:?}",
+            outcome.ordered
+        );
+        assert!(
+            outcome.ordered.contains(&"p/cheap1".to_owned()),
+            "cheap1 debe ser elegible: {:?}",
+            outcome.ordered
+        );
+        let mid = outcome.decisions.iter().find(|d| d.model_id == "p/mid");
+        assert_eq!(
+            mid.map(|d| d.reason),
+            Some(crate::classify::PaidGateReason::BlendCap),
+            "mid debe excluirse con reason=blend_cap: {:?}",
+            outcome.decisions
+        );
+    }
+
+    /// (b) Bypass exime de idx pero el techo de blend SIEMPRE aplica.
+    #[test]
+    fn paid_gate_bypass_still_subject_to_blend_cap() {
+        // P25 blend = 0.10 (de los regulares puntuados). Bypass model tiene blend 0.30 => excluido.
+        let models = vec![
+            paid_scored("p/cheap1", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap2", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap3", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap4", "0.10", "0.10", 100_000, 50),
+            // bypass, sin índice, pero blend 0.30 > techo P25 0.10
+            paid_model("special/bypass-expensive", "0.30", "0.30", 100_000),
+        ];
+        let mut cfg = gate_cfg();
+        cfg.bypass = vec!["special/*".to_owned()];
+        let outcome =
+            crate::classify::classify_paid_detailed(&models, PaidContext::new(None, &cfg, None));
+        assert!(
+            !outcome
+                .ordered
+                .contains(&"special/bypass-expensive".to_owned()),
+            "bypass no debe saltarse el blend cap: {:?}",
+            outcome.ordered
+        );
+        let d = outcome
+            .decisions
+            .iter()
+            .find(|d| d.model_id == "special/bypass-expensive");
+        assert_eq!(
+            d.map(|d| d.reason),
+            Some(crate::classify::PaidGateReason::BlendCap),
+            "bypass caro debe ser blend_cap: {:?}",
+            outcome.decisions
+        );
+    }
+
+    /// (c) Escalera paso ② relaja techo blend a max_absolute.
+    /// Con techo P25=0.10 nadie pasa (todos caros), step 1 no ayuda (índice ok),
+    /// step 2 sube techo a max_absolute=0.50 y el modelo de 0.30 entra.
+    #[test]
+    fn paid_gate_ladder_step2_raises_blend_ceiling_to_max_absolute() {
+        // Población de referencia: baratos puntuados => P25 blend 0.10.
+        // Único candidato "elegible" real para el gate: mid (blend 0.30, idx ok) queda fuera por blend_cap en step 0.
+        // Los baratos no son candidatos estructuralmente? sí lo son. Para forzar ladder, hagamos que los baratos
+        // fallen por índice (idx bajo) y el mid tenga idx ok pero blend entre P25 y max.
+        let models = vec![
+            // Baratos pero índice bajo: excluidos por quality_index en step 0 y step 1? step 1 baja floor a min_absolute (30).
+            // P25 index de regulares puntuados = 20 (todos 20) => floor clamp(20,30,55)=30.
+            // cheap tienen idx 20 < 30 => excluidos por index en step 0. Step 1 baja floor a 30 -> siguen excluidos (20<30).
+            paid_scored("p/cheap1", "0.10", "0.10", 100_000, 20),
+            paid_scored("p/cheap2", "0.10", "0.10", 100_000, 20),
+            paid_scored("p/cheap3", "0.10", "0.10", 100_000, 20),
+            paid_scored("p/cheap4", "0.10", "0.10", 100_000, 20),
+            // mid: idx 50 (pasa index) pero blend 0.30 > P25 blend 0.10 => excluido step 0 por blend_cap.
+            // step 1: floor -> min_absolute (30), idx 50 ok, pero blend still 0.10 ceiling => still excluded.
+            // step 2: ceiling -> max_absolute (0.50), blend 0.30 <= 0.50 => admitted.
+            paid_scored("p/mid", "0.30", "0.30", 100_000, 50),
+        ];
+        let outcome = crate::classify::classify_paid_detailed(
+            &models,
+            PaidContext::new(None, &gate_cfg(), None),
+        );
+        assert!(
+            outcome.ordered.contains(&"p/mid".to_owned()),
+            "step 2 debe relajar techo a max_absolute y admitir mid: {:?}",
+            outcome.ordered
+        );
+        assert_eq!(
+            outcome.ladder_step, 2,
+            "debe haberse aplicado el paso 2 de la escalera"
+        );
+        // los baratos siguen fuera por índice (idx 20 < min_absolute 30 incluso en step 2)
+        assert!(
+            !outcome.ordered.contains(&"p/cheap1".to_owned()),
+            "cheap1 no debe entrar: idx 20 < min_absolute 30: {:?}",
+            outcome.ordered
+        );
+    }
+
+    /// (3) exclude_unscored: false => los sin-puntuar son admisibles (sujetos a techo blend)
+    /// sin necesidad de bypass; el bypass sigue eximiendo del suelo idx.
+    #[test]
+    fn paid_gate_exclude_unscored_false_admits_unscored_subject_to_blend() {
+        // Población puntuada para activar el gate (P25 blend 0.10, P25 idx 50).
+        let scored = paid_scored("p/scored", "0.10", "0.10", 100_000, 50);
+        let unscored_ok = paid_model("p/unscored-ok", "0.08", "0.08", 100_000); // blend 0.08 <= 0.10
+        let unscored_expensive = paid_model("p/unscored-exp", "0.30", "0.30", 100_000); // blend 0.30 > 0.10
+        // Bypass con índice bajo (debería quedar excluido por index si no fuera bypass) pero blend ok.
+        let bypass_low_idx = paid_scored("p/bypass-low-idx", "0.08", "0.08", 100_000, 10);
+
+        let mut cfg = gate_cfg();
+        cfg.exclude_unscored = false;
+        cfg.bypass = vec!["p/bypass-low-idx".to_owned()];
+
+        let outcome = crate::classify::classify_paid_detailed(
+            &[scored, unscored_ok, unscored_expensive, bypass_low_idx],
+            PaidContext::new(None, &cfg, None),
+        );
+
+        assert!(
+            outcome.ordered.contains(&"p/unscored-ok".to_owned()),
+            "unscored con blend ok debe admitirse cuando exclude_unscored=false: {:?}",
+            outcome.ordered
+        );
+        assert!(
+            !outcome.ordered.contains(&"p/unscored-exp".to_owned()),
+            "unscored caro debe quedar fuera por blend_cap aun con exclude_unscored=false: {:?}",
+            outcome.ordered
+        );
+        assert!(
+            outcome.ordered.contains(&"p/bypass-low-idx".to_owned()),
+            "bypass debe eximir del suelo idx (idx=10 < floor): {:?}",
+            outcome.ordered
+        );
+    }
+
+    /// Bypass exime de índice pero el techo de blend se aplica (caso blend OK => admitido con reason bypass).
+    #[test]
+    fn paid_gate_bypass_admitted_when_blend_ok_records_reason() {
+        let models = vec![
+            paid_scored("p/cheap1", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap2", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap3", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/cheap4", "0.10", "0.10", 100_000, 50),
+            paid_model("special/bypass-ok", "0.08", "0.08", 100_000), // no index, blend ok
+        ];
+        let mut cfg = gate_cfg();
+        cfg.bypass = vec!["special/*".to_owned()];
+        let outcome =
+            crate::classify::classify_paid_detailed(&models, PaidContext::new(None, &cfg, None));
+        assert!(outcome.ordered.contains(&"special/bypass-ok".to_owned()));
+        let d = outcome
+            .decisions
+            .iter()
+            .find(|d| d.model_id == "special/bypass-ok");
+        assert_eq!(
+            d.map(|d| d.reason),
+            Some(crate::classify::PaidGateReason::QualityGateBypass)
         );
     }
 }

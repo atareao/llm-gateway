@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::classify::{
-    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, classify, classify_paid,
+    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, classify,
     effective_blend_price, matches_allow,
 };
 use crate::config::{ClassifyOverrides, DEFAULT_REFRESH_INTERVAL_MS, GatewayConfig, Profile};
@@ -1916,8 +1916,32 @@ impl Registry {
             entry.overrides.as_ref(),
             entry.cost_markup,
         );
-        let eligible_entries: Vec<ModelEntry> = classify_paid(catalog, context)
-            .into_iter()
+        let gate_outcome = crate::classify::classify_paid_detailed(catalog, context);
+        // Métricas de exclusión del gate de calidad paid (reason labels del contrato).
+        // Se materializan aquí (punto de expansión) porque aquí se tiene el catálogo
+        // completo, el contexto del backend y acceso a Metrics; classify_paid_detailed
+        // es pura y devuelve las decisiones sin side-effects.
+        for decision in &gate_outcome.decisions {
+            self.metrics
+                .record_candidate_exclusion(decision.reason.as_str(), 1);
+        }
+        // "Cada paso registra reason=quality_gate_relaxed" (spec): cuando la escalera
+        // se activa, contamos un evento por paso relajado (1..=3).
+        if gate_outcome.ladder_step > 0 && gate_outcome.ladder_step < 4 {
+            self.metrics.record_candidate_exclusion(
+                crate::classify::PaidGateReason::QualityGateRelaxed.as_str(),
+                gate_outcome.ladder_step as u64,
+            );
+        } else if gate_outcome.ladder_step == 4 {
+            // Last-resort (base sin filtro): registramos como 3 pasos relajados.
+            self.metrics.record_candidate_exclusion(
+                crate::classify::PaidGateReason::QualityGateRelaxed.as_str(),
+                3,
+            );
+        }
+        let eligible_entries: Vec<ModelEntry> = gate_outcome
+            .ordered
+            .iter()
             .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
             .collect();
         // Blacklist antes del dedup (purga cooldowns) para no perder el grupo
