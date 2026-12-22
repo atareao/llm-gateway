@@ -38,7 +38,7 @@ conserva su comportamiento y sigue siendo independiente.
 | `src/discovery.rs` | `resolve_criteria`, `free_eligible_models` (filtros + métrica), `order_models_by_preference`, gate de cuota **por proveedor** (`open/close/quota_gate_open(provider)`), `free_quota_skip`. |
 | `src/proxy.rs` | Enganche: expansión CI y OpenRouter con filtros, `retain_persistent_eligible`, `arbitrate_candidates` (free-first), `detect_daily_quota` (gate por proveedor), marca `no_tool_call` en la persistente, `record_free_quota_skip`. |
 | `src/providers/mod.rs` | `arbitrate` con `free_priority`: orden de grupos por rank mínimo de free. |
-| `src/metrics.rs` | `llm_gateway_candidate_exclusions`, `llm_gateway_persistent_blacklist`, saltos `llm_gateway_free_quota_skips` etiquetados por `provider`. |
+| `src/metrics.rs` | `llm_gateway_candidate_exclusions` (etiquetado por `route` y `reason`), `llm_gateway_persistent_blacklist`, saltos `llm_gateway_free_quota_skips` etiquetados por `provider`. |
 | `gateway.yaml.example` | Bloques comentados `free_gate:` y `eligibility:` por backend. |
 | `tests/free_gate.rs`, `tests/providers.rs` | Tests e2e de criterios, prioridad, saltos, salto a pago y blacklist persistente; unitarios en los módulos. |
 
@@ -49,7 +49,7 @@ conserva su comportamiento y sigue siendo independiente.
 `free_gate.eligibility` se aplica a todos los candidatos dinámicos, free y paid.
 Con override por backend (ver [Configuración](#variables--configuración)). Un
 candidato que incumple cualquier criterio **no se selecciona** y su motivo se
-contabiliza en `llm_gateway_candidate_exclusions_total{reason}`:
+contabiliza en `llm_gateway_candidate_exclusions_total{route, reason}`:
 
 - `capabilities`: subconjunto de `text`, `tool_use`, `streaming`,
   `structured_output`, `reasoning`. El modelo SHALL declararlas **todas**;
@@ -257,7 +257,7 @@ cargo test --no-fail-fast          # 565 tests: unit + integración, todos verde
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 
-# Exclusiones por motivo (aparece con la primera exclusión):
+# Exclusiones por ruta y motivo (aparece con la primera exclusión):
 curl -s localhost:8080/metrics | grep llm_gateway_candidate_exclusions
 
 # Saltos del tier free por proveedor (series a 0 desde el arranque):

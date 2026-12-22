@@ -468,7 +468,7 @@ impl Metrics {
         let candidate_exclusions = meter
             .u64_counter("llm_gateway_candidate_exclusions")
             .with_description(
-                "Candidatos excluidos por criterio de elegibilidad, por motivo (reason).",
+                "Candidatos excluidos por criterio de elegibilidad, por ruta y motivo (reason).",
             )
             .build();
         let persistent_blacklist = meter
@@ -867,9 +867,14 @@ impl Metrics {
     ///
     /// El vocabulario de motivos es el de [`crate::free_gate::reasons`]; la
     /// serie no está pre-registrada y aparece con la primera exclusión.
-    pub fn record_candidate_exclusion(&self, reason: &str, count: u64) {
-        self.candidate_exclusions
-            .add(count, &[KeyValue::new("reason", reason.to_owned())]);
+    pub fn record_candidate_exclusion(&self, route: &str, reason: &str, count: u64) {
+        self.candidate_exclusions.add(
+            count,
+            &[
+                KeyValue::new("route", route.to_owned()),
+                KeyValue::new("reason", reason.to_owned()),
+            ],
+        );
     }
 
     /// Fija el tamaño actual de la blacklist persistente en disco.
@@ -1133,6 +1138,15 @@ mod tests {
     fn line_for<'a>(text: &'a str, name: &str, route: &str) -> Option<&'a str> {
         text.lines()
             .find(|line| line.starts_with(name) && line.contains(&format!(r#"route="{route}""#)))
+    }
+
+    /// Serie de exclusiones de candidatos filtrada por ruta y reason.
+    fn exclusion_line<'a>(text: &'a str, route: &str, reason: &str) -> Option<&'a str> {
+        text.lines().find(|line| {
+            line.starts_with("llm_gateway_candidate_exclusions_total")
+                && line.contains(&format!(r#"route="{route}""#))
+                && line.contains(&format!(r#"reason="{reason}""#))
+        })
     }
 
     /// Valor (último campo) de una línea de serie.
@@ -1594,25 +1608,23 @@ mod tests {
     fn candidate_exclusions_counter_is_recorded_by_reason() {
         let metrics = Metrics::new(&config("exclusiones-criterio", false));
 
-        metrics.record_candidate_exclusion(crate::free_gate::reasons::MIN_CONTEXT, 2);
-        metrics.record_candidate_exclusion(crate::free_gate::reasons::PERSISTENT_BLACKLIST, 1);
+        metrics.record_candidate_exclusion(
+            "exclusiones-criterio",
+            crate::free_gate::reasons::MIN_CONTEXT,
+            2,
+        );
+        metrics.record_candidate_exclusion(
+            "exclusiones-criterio",
+            crate::free_gate::reasons::PERSISTENT_BLACKLIST,
+            1,
+        );
 
         let text = metrics.render();
-        let min_context = text
-            .lines()
-            .find(|line| {
-                line.starts_with("llm_gateway_candidate_exclusions_total")
-                    && line.contains(r#"reason="min_context""#)
-            })
+        let min_context = exclusion_line(&text, "exclusiones-criterio", "min_context")
             .expect("serie de exclusiones min_context");
         assert_eq!(value(min_context), "2", "exclusiones min_context:\n{text}");
 
-        let persistent = text
-            .lines()
-            .find(|line| {
-                line.starts_with("llm_gateway_candidate_exclusions_total")
-                    && line.contains(r#"reason="persistent_blacklist""#)
-            })
+        let persistent = exclusion_line(&text, "exclusiones-criterio", "persistent_blacklist")
             .expect("serie de exclusiones persistent_blacklist");
         assert_eq!(value(persistent), "1", "exclusiones blacklist:\n{text}");
     }
@@ -1630,10 +1642,10 @@ mod tests {
             "quality_gate_relaxed",
             "exclude_override",
         ] {
-            metrics.record_candidate_exclusion(reason, 1);
+            metrics.record_candidate_exclusion("gate-paid-reasons", reason, 1);
         }
         // relajación por pasos: 2 pasos más
-        metrics.record_candidate_exclusion("quality_gate_relaxed", 2);
+        metrics.record_candidate_exclusion("gate-paid-reasons", "quality_gate_relaxed", 2);
 
         let text = metrics.render();
         for (reason, expected) in [
@@ -1644,12 +1656,7 @@ mod tests {
             ("quality_gate_relaxed", "3"),
             ("exclude_override", "1"),
         ] {
-            let line = text
-                .lines()
-                .find(|line| {
-                    line.starts_with("llm_gateway_candidate_exclusions_total")
-                        && line.contains(&format!(r#"reason="{reason}""#))
-                })
+            let line = exclusion_line(&text, "gate-paid-reasons", reason)
                 .unwrap_or_else(|| panic!("falta serie reason={reason}:\n{text}"));
             assert_eq!(value(line), expected, "reason={reason}:\n{text}");
         }
