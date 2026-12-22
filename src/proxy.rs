@@ -619,7 +619,12 @@ async fn expand_backends(
                 // expansión, free y pago por igual. El filtro va tras la
                 // expansión de `discovery` (que solo conoce su blacklist
                 // transitoria por cooldown).
-                let models = retain_persistent_eligible(state, provider, models);
+                let models = retain_persistent_eligible(
+                    state,
+                    &state.config.route[route_idx].name,
+                    provider,
+                    models,
+                );
                 for model in models {
                     candidates.push(
                         Candidate::from_backend(slot, backend)
@@ -649,6 +654,7 @@ async fn expand_backends(
 /// con `reason="persistent_blacklist"`.
 fn retain_persistent_eligible(
     state: &AppState,
+    route: &str,
     provider: &str,
     models: Vec<String>,
 ) -> Vec<String> {
@@ -658,9 +664,11 @@ fn retain_persistent_eligible(
         .retain_eligible(provider, &models);
     let excluded = (before - eligible.len()) as u64;
     if excluded > 0 {
-        state
-            .metrics
-            .record_candidate_exclusion(crate::free_gate::reasons::PERSISTENT_BLACKLIST, excluded);
+        state.metrics.record_candidate_exclusion(
+            route,
+            crate::free_gate::reasons::PERSISTENT_BLACKLIST,
+            excluded,
+        );
     }
     eligible
 }
@@ -818,20 +826,25 @@ async fn expand_cheaperinference(
         .as_ref()
         .and_then(|d| d.overrides.as_ref())
         .map(|o| o.exclude.as_slice());
+    let route_name = &state.config.route[route_idx].name;
     let mut ids: Vec<String> = Vec::with_capacity(models.len());
     for model in models.iter() {
         if requires_tool_call && !model.tool_use {
-            state
-                .metrics
-                .record_candidate_exclusion(crate::free_gate::reasons::REQUEST_TOOL_USE, 1);
+            state.metrics.record_candidate_exclusion(
+                route_name,
+                crate::free_gate::reasons::REQUEST_TOOL_USE,
+                1,
+            );
             continue;
         }
         // Exclusión por configuración (change `add-cheaperinference-model-exclusions`):
         // coincidencia exacta del id en `discovery.overrides.exclude`.
         if crate::free_gate::excluded_by_config(&model.id, exclude_opt) {
-            state
-                .metrics
-                .record_candidate_exclusion(crate::free_gate::reasons::CONFIG_EXCLUDE, 1);
+            state.metrics.record_candidate_exclusion(
+                route_name,
+                crate::free_gate::reasons::CONFIG_EXCLUDE,
+                1,
+            );
             continue;
         }
         let features = crate::free_gate::CandidateFeatures::from_ci(model);
@@ -842,13 +855,17 @@ async fn expand_cheaperinference(
             &criteria,
             request_tokens,
         ) {
-            state.metrics.record_candidate_exclusion(reason, 1);
+            state
+                .metrics
+                .record_candidate_exclusion(route_name, reason, 1);
             continue;
         }
         if !(model.input_price_per_m.is_finite() && model.output_price_per_m.is_finite()) {
-            state
-                .metrics
-                .record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
+            state.metrics.record_candidate_exclusion(
+                route_name,
+                crate::free_gate::reasons::UNKNOWN_PRICE,
+                1,
+            );
             continue;
         }
         ids.push(model.id.clone());
@@ -856,7 +873,12 @@ async fn expand_cheaperinference(
     let ids = state.discovery.blacklist().retain_eligible(&ids);
     // Blacklist persistente (change `add-dynamic-free-gate`): aplica a todos
     // los proveedores, también a CheaperInference.
-    let ids = retain_persistent_eligible(state, crate::providers::provider_name(backend.kind), ids);
+    let ids = retain_persistent_eligible(
+        state,
+        &state.config.route[route_idx].name,
+        crate::providers::provider_name(backend.kind),
+        ids,
+    );
     // Criterios de preferencia (change `add-dynamic-free-gate`): implicit-
     // caching y salud reciente; reordenación estable que no excluye.
     let by_id: HashMap<&str, &crate::providers::ProviderModel> = models
@@ -933,9 +955,11 @@ fn arbitrate_candidates(
         // obligatorio): no se degrada a `∞` para intentarlo el último ni se
         // reinserta después en su posición de expansión.
         let Some(price) = candidate_price(state, candidate) else {
-            state
-                .metrics
-                .record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
+            state.metrics.record_candidate_exclusion(
+                &route.name,
+                crate::free_gate::reasons::UNKNOWN_PRICE,
+                1,
+            );
             continue;
         };
         let (pin, pout) = price;
