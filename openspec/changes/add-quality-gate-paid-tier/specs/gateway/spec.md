@@ -30,6 +30,12 @@ El gateway SHALL ordenar los elegibles por precio ascendente usando `blend = 0.7
 - **WHEN** se calculan los elegibles
 - **THEN** el modelo queda excluido
 
+#### Scenario: Sin coincidencias con la lista curada
+- **GIVEN** que ni el `quality_gate` ni `bypass` dejan ningún candidato elegible en el catálogo (p. ej. ningún modelo paid declara tool-calling), agotada la escalera anti-desierto
+- **WHEN** se expande el backend de pago
+- **THEN** aporta cero candidatos
+- **AND** la ruta continúa con el siguiente backend declarado (el `static` final si existe)
+
 #### Scenario: Sin rotación entre expansiones
 - **GIVEN** un backend de pago con varios modelos elegibles
 - **WHEN** se expande dos veces seguidas
@@ -80,6 +86,11 @@ Los ids listados en `discovery.overrides.exclude` del perfil SHALL quedar descal
 - **WHEN** su blend cumple el techo
 - **THEN** el candidato es elegible con `reason="quality_gate_bypass"` registrado
 - **AND** si su blend SUPERARA el techo, se excluiría igualmente con `reason="blend_cap"`
+
+#### Scenario: Bypass por glob de familia
+- **GIVEN** `quality_gate.bypass` con el patrón `qwen/qwen4-*`
+- **WHEN** el catálogo contiene `qwen/qwen4-35b-a3b` sin `coding_agent_index` y con blend dentro del techo
+- **THEN** el candidato es elegible con `reason="quality_gate_bypass"` registrado
 
 #### Scenario: Sin puntuación excluido
 - **GIVEN** `exclude_unscored: true` y un candidato sin `coding_agent_index` fuera de `bypass`

@@ -5,6 +5,7 @@
 ### RED Phase - Write Failing Tests
 - [ ] **Test 1**: Unit - umbrales: clamp(P25, min_absolute, max_absolute) para idx y blend
 - [ ] **Test 2**: Unit - bypass exime del suelo idx y de unscored, pero NO del techo blend
+- [ ] **Test 2b**: Unit - entrada de `bypass` como glob: `qwen/qwen4-*` cubre `qwen/qwen4-35b-a3b`; un glob sin coincidencias no falla
 - [ ] **Test 3**: Unit - escalera anti-desierto: orden ① idx→min_absolute, ② blend→max_absolute, ③ unscored; no resucita ids en `overrides.exclude`
 - [ ] **Test 4**: Unit - config con `discovery.allow` presente: carga OK, patrones ignorados, aviso de deprecación
 - [ ] **Test 5**: Integration - modelo con idx bajo el suelo se excluye (reason=quality_index)
@@ -16,7 +17,7 @@
 - [ ] Run tests and confirm they fail (RED)
 
 ### GREEN Phase - Minimal Implementation
-- [ ] `src/config.rs`: struct `QualityGate` con defaults y validación; campo `allow` deprecado (se acepta e ignora con aviso)
+- [ ] `src/config.rs`: struct `QualityGate` con defaults y validación; campo `allow` deprecado (se acepta e ignora con aviso); `bypass` como glob patterns
 - [ ] `src/discovery.rs`: parseo de `benchmarks.artificial_analysis.coding_agent_index`; retirada de la lógica de allow en paid
 - [ ] `src/classify.rs`: filtro del pool paid + recálculo periódico de percentiles + escalera + precedencia exclude
 - [ ] `src/metrics.rs`: labels `reason` nuevos

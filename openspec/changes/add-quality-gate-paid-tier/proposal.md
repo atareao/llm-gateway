@@ -11,7 +11,14 @@ El backend `openrouter_paid` elige modelo por una `discovery.allow` manual (list
 - Nuevo bloque de configuración `quality_gate` por backend `openrouter_paid`: `index.min_percentile`/`min_absolute`/`max_absolute`, `blend.max_percentile`/`min_absolute`/`max_absolute`, `recompute_interval_ms`, `exclude_unscored`, `bypass`.
 - Suelo de idx = clamp(P25 del catálogo puntuado, min_absolute=30, max_absolute=55); techo de blend = clamp(P25, min_absolute=0.05, max_absolute=0.50). Recálculo cada `recompute_interval_ms` (default 24 h).
 - `exclude_unscored: true` por defecto en paid: sin `coding_agent_index` no es elegible, salvo `bypass`.
-- `bypass`: ids que eximen del suelo de idx y de la exclusión unscored; el techo de blend SIEMPRE aplica (el presupuesto no se negocia).
+- `bypass`:                        # patrones glob; exime SOLO de idx, nunca de blend
+  - "qwen/qwen4-*"
+  - "deepseek/deepseek-v4-flash*"
+  - "inclusionai/ling-3.1-flash"
+  - "tencent/hy4-flash"
+  - "nvidia/nemotron-3.5-lightning"
+  - "qwen/qwen3.7-flash"
+  - "thinkingmachines/inkling-2-mini"
 - Precedencia de descalificación: `discovery.overrides.exclude` vence a todo, incluido `bypass` y la escalera anti-desierto (la escalera jamás resucita un excluido).
 - Escalera anti-desierto si el pool elegible queda vacío: ① suelo idx→min_absolute, ② techo blend→max_absolute, ③ admitir sin-puntuar más barato. Nunca 429/502 por gate.
 - Degradación: si el catálogo no trae puntuaciones (campo ausente/retirado), el gate queda inactivo y no filtra.
