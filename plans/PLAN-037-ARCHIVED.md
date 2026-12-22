@@ -1,7 +1,9 @@
 # PLAN-037 — Concurrencia de qwen4 y backpressure local→cloud
 
 - **Issue:** atareao/llm-gateway#115
-- **Estado:** En curso
+- **Rama:** `feature/qwen4-concurrency` (desde `development`)
+- **PR:** #116 (a `development`); release v0.11.0 (#117)
+- **Estado:** Archivado
 - **Fecha:** 2026-12-22
 - **Alcance:** documentación + verificación (sin cambios de código del gateway)
 
@@ -26,9 +28,9 @@ Síntoma: los subagentes de opencode que usaban el modelo local se sentían lent
 - [x] `concurrencyLimit: 2` → HTTP 429 inmediato al superar 2 peticiones simultáneas.
 - [x] `disableKeepAlives: true` (evita el `transport_error` de ~54 s tras un stream).
 - [x] Verificación E2E: 429 (≤6 ms) → failover OpenRouter (~0.5 s, `attempts=2`).
-- [ ] Redactar `docs/qwen4-concurrency.md`.
-- [ ] Revisar/mergear los PRs adyacentes (#14, #33).
-- [ ] Archivar el plan como `PLAN-037-ARCHIVED.md`.
+- [x] Redactar `docs/qwen4-concurrency.md`.
+- [x] Revisar/mergear los PRs adyacentes (#14, #33, #116).
+- [x] Archivar el plan como `PLAN-037-ARCHIVED.md`.
 
 ## Decisiones
 
@@ -42,3 +44,10 @@ Síntoma: los subagentes de opencode que usaban el modelo local se sentían lent
 - Vigilar coste: con 4 sesiones simultáneas ~2 peticiones desbordan a OpenRouter.
 - Considerar `scheduler.settings.fifo.priority` si se añaden más modelos locales.
 - Opcional: medir la tasa de 429 (`llm_gateway_failover_total`) durante una semana.
+
+## Cierre
+
+- PR `feature/qwen4-concurrency` → `development` (#116) mergeado.
+- Release `development` → `main` (#117): **v0.11.0** (tag + GitHub Release con binarios).
+- PRs adyacentes mergeados: `podman-quadlets` #14, `opencode` #33 (+ release #34).
+- Plan renombrado a `PLAN-037-ARCHIVED.md`.
