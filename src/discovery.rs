@@ -1348,6 +1348,7 @@ impl crate::free_gate::HealthLookup for BlacklistHealth<'_> {
 fn free_eligible_models(
     catalog: &[ModelEntry],
     entry: &DynamicBackend,
+    route: &str,
     request_tokens: Option<u64>,
     metrics: &Metrics,
 ) -> Vec<ModelEntry> {
@@ -1364,7 +1365,7 @@ fn free_eligible_models(
                 request_tokens,
             ) {
                 Some(reason) => {
-                    metrics.record_candidate_exclusion(reason, 1);
+                    metrics.record_candidate_exclusion(route, reason, 1);
                     None
                 }
                 None => Some(model.clone()),
@@ -1377,7 +1378,11 @@ fn free_eligible_models(
         .filter(|model| match price_per_token(model) {
             Some(_) => true,
             None => {
-                metrics.record_candidate_exclusion(crate::free_gate::reasons::UNKNOWN_PRICE, 1);
+                metrics.record_candidate_exclusion(
+                    route,
+                    crate::free_gate::reasons::UNKNOWN_PRICE,
+                    1,
+                );
                 false
             }
         })
@@ -1858,7 +1863,13 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(route, backend))
             .cloned();
-        let eligible = free_eligible_models(catalog, entry, request_tokens, &self.metrics);
+        let eligible = free_eligible_models(
+            catalog,
+            entry,
+            self.route_name(route),
+            request_tokens,
+            &self.metrics,
+        );
         let eligible = dedup_by_canonical(&eligible, sticky.as_deref());
         let ordered = classify(&eligible, entry.classify_context());
         self.metrics
@@ -1886,12 +1897,17 @@ impl Registry {
             .filter_map(|id| eligible.iter().find(|m| m.id == *id).cloned())
             .collect();
         let outcome = crate::free_gate::apply_free_quality_gate(&scored, &entry.free_quality_gate);
+        let route_name = self.route_name(route);
         for (_, reason) in &outcome.excluded {
-            self.metrics.record_candidate_exclusion(reason, 1);
+            self.metrics
+                .record_candidate_exclusion(route_name, reason, 1);
         }
         if outcome.relaxed {
-            self.metrics
-                .record_candidate_exclusion(crate::free_gate::reasons::QUALITY_GATE_RELAXED, 1);
+            self.metrics.record_candidate_exclusion(
+                route_name,
+                crate::free_gate::reasons::QUALITY_GATE_RELAXED,
+                1,
+            );
         }
         // Defensa: el gate nunca debe dejar el pool vacío (429/502); la
         // escalera interna ya lo garantiza, esto es una doble barrera.
@@ -2025,20 +2041,23 @@ impl Registry {
         // Se materializan aquí (punto de expansión) porque aquí se tiene el catálogo
         // completo, el contexto del backend y acceso a Metrics; classify_paid_detailed
         // es pura y devuelve las decisiones sin side-effects.
+        let route_name = self.route_name(route);
         for decision in &gate_outcome.decisions {
             self.metrics
-                .record_candidate_exclusion(decision.reason.as_str(), 1);
+                .record_candidate_exclusion(route_name, decision.reason.as_str(), 1);
         }
         // "Cada paso registra reason=quality_gate_relaxed" (spec): cuando la escalera
         // se activa, contamos un evento por paso relajado (1..=3).
         if gate_outcome.ladder_step > 0 && gate_outcome.ladder_step < 4 {
             self.metrics.record_candidate_exclusion(
+                route_name,
                 crate::classify::PaidGateReason::QualityGateRelaxed.as_str(),
                 gate_outcome.ladder_step as u64,
             );
         } else if gate_outcome.ladder_step == 4 {
             // Last-resort (base sin filtro): registramos como 3 pasos relajados.
             self.metrics.record_candidate_exclusion(
+                route_name,
                 crate::classify::PaidGateReason::QualityGateRelaxed.as_str(),
                 3,
             );
@@ -2074,7 +2093,8 @@ impl Registry {
                     request_tokens,
                 ) {
                     Some(reason) => {
-                        self.metrics.record_candidate_exclusion(reason, 1);
+                        self.metrics
+                            .record_candidate_exclusion(route_name, reason, 1);
                         false
                     }
                     None => true,
@@ -2237,7 +2257,9 @@ impl Registry {
             // Dedup por identidad canónica DESPUÉS de la elegibilidad (mismo
             // criterio que expand_free); sin sticky aquí porque /v1/models no
             // expone selección por ruta.
-            let eligible = free_eligible_models(&catalog, entry, None, &self.metrics);
+            // `eligible_model_ids` agrega todas las rutas (/v1/models), así
+            // que la exclusión se etiqueta con ruta vacía (sin ruta única).
+            let eligible = free_eligible_models(&catalog, entry, "", None, &self.metrics);
             let eligible = dedup_by_canonical(&eligible, None);
             for id in classify(&eligible, entry.classify_context()) {
                 let identity = eligible

@@ -45,7 +45,7 @@ existente, change `add-dynamic-free-gate`):
    barrera: la escalera interna + guarda en `expand_free`).
 
 Las exclusiones alimentan la métrica existente
-`llm_gateway_candidate_exclusions_total{reason=…}`. `discovery.overrides.exclude`
+`llm_gateway_candidate_exclusions_total{route=…, reason=…}`. `discovery.overrides.exclude`
 (coincidencia exacta) tiene prioridad: se evalúa antes y no hay forma de
 reentrar por `bypass`.
 
