@@ -1,4 +1,21 @@
 # Changelog
+## [0.11.0] - 2026-12-22
+
+### Bug Fixes
+
+- *(metrics)* Etiqueta route en llm_gateway_candidate_exclusions_total (#114)
+
+### Documentation
+
+- *(qwen4)* Concurrencia y backpressure local→cloud
+
+### Features
+
+- *(free-gate)* Gate de calidad lite para openrouter_free (#111) (#112)
+
+### Miscellaneous Tasks
+
+- *(openspec)* Archivar add-free-gate-lite + PLAN-036-ARCHIVED (#113)
 ## [0.10.1] - 2026-12-22
 
 ### Other
