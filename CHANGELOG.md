@@ -1,4 +1,9 @@
 # Changelog
+## [0.11.1] - 2026-12-22
+
+### Miscellaneous Tasks
+
+- *(plans)* Archivar PLAN-037 (#115)
 ## [0.11.0] - 2026-12-22
 
 ### Bug Fixes
