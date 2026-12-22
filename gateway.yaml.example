@@ -65,7 +65,8 @@ route:
           #   min_context: 1000000
           #   exclude_unstable: true    # excluye ids *-alpha/-beta/-preview/…
           # rotation: true   # opt-in: round-robin; por defecto, selección pegajosa
-      # Respaldo de PAGO dinámico: el más barato de la lista curada.
+      # Respaldo de PAGO dinámico: curado por quality_gate data-driven.
+      # allow deprecada (#108): si aún existe se ignora con aviso; el quality_gate curadorea el tier paid.
       - kind: openrouter_paid
         profile: architect
         base_url: "https://openrouter.ai/api/v1"
@@ -74,8 +75,7 @@ route:
           # Debe coincidir con el TTL del backend free que comparte `base_url`.
           refresh_interval_ms: 300000
           min_context: 32768
-          # Lista curada: patrones glob sobre el id (`*` = cero o más caracteres).
-          # Editable sin recompilar ni tocar el binario.
+          # Lista curada (deprecada): se mantiene por compatibilidad; el gate la ignora con aviso.
           allow:
             - "deepseek/deepseek-v4.1-flash*"
             - "z-ai/glm-5.*-flash"
@@ -84,6 +84,27 @@ route:
             - "inclusionai/ling-3.1-flash"
             - "nvidia/nemotron-3.5-lightning"
             - "minimax/minimax-m3.*-flash"
+          # Gate de calidad data-driven (percentiles P25 + clamps). Recalcula cada 24 h.
+          quality_gate:
+            index:
+              min_percentile: 25
+              min_absolute: 30
+              max_absolute: 55
+            blend:
+              max_percentile: 25
+              min_absolute: 0.05
+              max_absolute: 0.50
+            recompute_interval_ms: 86400000
+            exclude_unscored: true
+            # Bypass: exime de idx/unscored, NUNCA del techo de blend. exclude vence a bypass.
+            bypass:
+              - "qwen/qwen4-*"
+              - "deepseek/deepseek-v4-flash*"
+              - "inclusionai/ling-3.1-flash"
+              - "tencent/hy4-flash"
+              - "nvidia/nemotron-3.5-lightning"
+              - "qwen/qwen3.7-flash"
+              - "thinkingmachines/inkling-2-mini"
           # Cadencia mínima de reselección (4 h) e histéresis de precio (20 %).
           reselect_interval_ms: 14400000
           min_price_delta: 0.20
@@ -100,7 +121,8 @@ route:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: 60000
           min_context: 32768
-      # Respaldo de PAGO dinámico: el más barato de la lista curada.
+      # Respaldo de PAGO dinámico: curado por quality_gate data-driven.
+      # allow deprecada (#108): si aún existe se ignora con aviso; el quality_gate curadorea el tier paid.
       - kind: openrouter_paid
         profile: code
         base_url: "https://openrouter.ai/api/v1"
@@ -108,6 +130,7 @@ route:
         discovery:
           refresh_interval_ms: 300000
           min_context: 32768
+          # Lista curada (deprecada): se mantiene por compatibilidad; el gate la ignora con aviso.
           allow:
             - "deepseek/deepseek-v4.1-flash*"
             - "z-ai/glm-5.*-flash"
@@ -116,6 +139,25 @@ route:
             - "inclusionai/ling-3.1-flash"
             - "nvidia/nemotron-3.5-lightning"
             - "minimax/minimax-m3.*-flash"
+          quality_gate:
+            index:
+              min_percentile: 25
+              min_absolute: 30
+              max_absolute: 55
+            blend:
+              max_percentile: 25
+              min_absolute: 0.05
+              max_absolute: 0.50
+            recompute_interval_ms: 86400000
+            exclude_unscored: true
+            bypass:
+              - "qwen/qwen4-*"
+              - "deepseek/deepseek-v4-flash*"
+              - "inclusionai/ling-3.1-flash"
+              - "tencent/hy4-flash"
+              - "nvidia/nemotron-3.5-lightning"
+              - "qwen/qwen3.7-flash"
+              - "thinkingmachines/inkling-2-mini"
           reselect_interval_ms: 14400000
           min_price_delta: 0.20
       - base_url: "https://openrouter.ai/api/v1"   # último recurso estático
@@ -131,7 +173,8 @@ route:
           refresh_interval_ms: 300000
           blacklist_cooldown_ms: 60000
           min_context: 32768
-      # Respaldo de PAGO dinámico: el más barato de la lista curada.
+      # Respaldo de PAGO dinámico: curado por quality_gate data-driven.
+      # allow deprecada (#108): si aún existe se ignora con aviso; el quality_gate curadorea el tier paid.
       - kind: openrouter_paid
         profile: writer
         base_url: "https://openrouter.ai/api/v1"
@@ -139,6 +182,7 @@ route:
         discovery:
           refresh_interval_ms: 300000
           min_context: 32768
+          # Lista curada (deprecada): se mantiene por compatibilidad; el gate la ignora con aviso.
           allow:
             - "deepseek/deepseek-v4.1-flash*"
             - "z-ai/glm-5.*-flash"
@@ -147,6 +191,25 @@ route:
             - "inclusionai/ling-3.1-flash"
             - "nvidia/nemotron-3.5-lightning"
             - "minimax/minimax-m3.*-flash"
+          quality_gate:
+            index:
+              min_percentile: 25
+              min_absolute: 30
+              max_absolute: 55
+            blend:
+              max_percentile: 25
+              min_absolute: 0.05
+              max_absolute: 0.50
+            recompute_interval_ms: 86400000
+            exclude_unscored: true
+            bypass:
+              - "qwen/qwen4-*"
+              - "deepseek/deepseek-v4-flash*"
+              - "inclusionai/ling-3.1-flash"
+              - "tencent/hy4-flash"
+              - "nvidia/nemotron-3.5-lightning"
+              - "qwen/qwen3.7-flash"
+              - "thinkingmachines/inkling-2-mini"
           reselect_interval_ms: 14400000
           min_price_delta: 0.20
       - base_url: "https://openrouter.ai/api/v1"   # último recurso estático

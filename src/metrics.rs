@@ -1428,6 +1428,7 @@ mod tests {
                         eligibility: None,
                         min_price_delta: 0.20,
                         rotation: false,
+                        quality_gate: crate::config::QualityGate::default(),
                     }),
                     warmup: None,
                 }],
@@ -1613,6 +1614,44 @@ mod tests {
             })
             .expect("serie de exclusiones persistent_blacklist");
         assert_eq!(value(persistent), "1", "exclusiones blacklist:\n{text}");
+    }
+
+    /// Gate de calidad paid: las exclusiones se registran con las razones del contrato.
+    #[test]
+    fn paid_quality_gate_exclusion_reasons_are_recorded() {
+        let metrics = Metrics::new(&config("gate-paid-reasons", false));
+
+        for reason in [
+            "quality_index",
+            "blend_cap",
+            "unscored",
+            "quality_gate_bypass",
+            "quality_gate_relaxed",
+            "exclude_override",
+        ] {
+            metrics.record_candidate_exclusion(reason, 1);
+        }
+        // relajación por pasos: 2 pasos más
+        metrics.record_candidate_exclusion("quality_gate_relaxed", 2);
+
+        let text = metrics.render();
+        for (reason, expected) in [
+            ("quality_index", "1"),
+            ("blend_cap", "1"),
+            ("unscored", "1"),
+            ("quality_gate_bypass", "1"),
+            ("quality_gate_relaxed", "3"),
+            ("exclude_override", "1"),
+        ] {
+            let line = text
+                .lines()
+                .find(|line| {
+                    line.starts_with("llm_gateway_candidate_exclusions_total")
+                        && line.contains(&format!(r#"reason="{reason}""#))
+                })
+                .unwrap_or_else(|| panic!("falta serie reason={reason}:\n{text}"));
+            assert_eq!(value(line), expected, "reason={reason}:\n{text}");
+        }
     }
 
     /// El gauge del tamaño de la blacklist persistente publica el último
