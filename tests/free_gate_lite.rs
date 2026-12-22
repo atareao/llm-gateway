@@ -140,6 +140,23 @@ fn t6_inactive_without_any_index() {
     assert!(!out.relaxed);
 }
 
+/// T9: bordes de `min_index` aceptados (0 y 100 son válidos).
+#[test]
+fn t9_min_index_bounds_accepted() {
+    let models = vec![model("a", Some(0)), model("b", Some(100))];
+    let out = apply_free_quality_gate(&models, &gate(0, false, &[]));
+    assert_eq!(ids(&out.kept), vec!["b", "a"]);
+    assert!(out.excluded.is_empty());
+
+    let out = apply_free_quality_gate(&models, &gate(100, false, &[]));
+    assert_eq!(ids(&out.kept), vec!["b"]);
+    assert_eq!(
+        out.excluded,
+        vec![("a".to_string(), "quality_index")],
+        "idx 0 bajo el suelo 100 se excluye"
+    );
+}
+
 /// T7: defaults del bloque + validación de `min_index` fuera de 0..=100.
 #[test]
 fn t7_config_defaults_and_validation() {

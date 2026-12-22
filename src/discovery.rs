@@ -1898,6 +1898,11 @@ impl Registry {
         if !outcome.kept.is_empty() {
             candidates = outcome.kept.iter().map(|m| m.id.clone()).collect();
         }
+        // El gate está activo si al menos un candidato trae idx. En
+        // degradación (ningún idx) la selección pegajosa conserva su
+        // comportamiento previo; con gate activo la cabecera la fija el
+        // idx descendente (contrato `add-free-gate-lite`).
+        let gate_active = scored.iter().any(|m| m.coding_agent_index().is_some());
 
         if entry.rotation {
             let offset = entry.rotation_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
@@ -1907,7 +1912,8 @@ impl Registry {
 
         let mut selections = self.write_free_selections();
         let sticky = selections.get(&(route, backend)).cloned();
-        if let Some(sticky) = sticky
+        if !gate_active
+            && let Some(sticky) = sticky
             && let Some(position) = candidates.iter().position(|model| model == &sticky)
         {
             let model = candidates.remove(position);
@@ -3175,6 +3181,26 @@ route:
             got,
             vec!["dyn/hi:free".to_string(), "dyn/none:free".to_string()],
             "el suelo 40 excluye dyn/lo:free y ordena por idx descendente"
+        );
+
+        // Segunda expansión: aparece un candidato mejor que la selección
+        // pegajosa anterior. Con el gate activo la cabecera la fija el idx
+        // descendente, NO el sticky (contrato add-free-gate-lite).
+        registry.catalog(base).expect("caché registrada").seed(vec![
+            free_entry_with_idx("dyn/better:free", 90),
+            free_entry_with_idx("dyn/hi:free", 70),
+            free_entry_with_idx("dyn/lo:free", 25),
+            free_entry("dyn/none:free", &["tools", "tool_choice"], 200_000),
+        ]);
+        let got2 = registry.expand(0, 0, None).await;
+        assert_eq!(
+            got2.first().map(String::as_str),
+            Some("dyn/better:free"),
+            "con el gate activo la cabecera es el idx máximo, no el pegajoso"
+        );
+        assert!(
+            !got2.contains(&"dyn/lo:free".to_string()),
+            "el suelo sigue excluyendo dyn/lo:free en la segunda expansión"
         );
     }
 
