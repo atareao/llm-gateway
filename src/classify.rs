@@ -548,24 +548,25 @@ fn ladder_params(
     blend_ceiling: f64,
     ladder_step: LadderStep,
 ) -> (u8, f64, bool) {
+    // El tercer valor es `admit_unscored_by_ladder`: solo true en Step3, donde la
+    // escalera admite explícitamente los modelos sin índice. En el resto de pasos
+    // la exclusión por "unscored" la decide `quality_gate.exclude_unscored` dentro
+    // de `gate_reason_for_model` (no debe forzarse aquí, o se etiquetan como
+    // elegibles modelos que el filtro realmente excluyó).
     match ladder_step {
-        LadderStep::Step0 => (index_floor, blend_ceiling, quality_gate.exclude_unscored),
-        LadderStep::Step1 => (
-            quality_gate.index.min_absolute,
-            blend_ceiling,
-            quality_gate.exclude_unscored,
-        ),
+        LadderStep::Step0 => (index_floor, blend_ceiling, false),
+        LadderStep::Step1 => (quality_gate.index.min_absolute, blend_ceiling, false),
         LadderStep::Step2 => (
             quality_gate.index.min_absolute,
             quality_gate.blend.max_absolute,
-            quality_gate.exclude_unscored,
+            false,
         ),
         LadderStep::Step3 => (
             quality_gate.index.min_absolute,
             quality_gate.blend.max_absolute,
             true,
         ),
-        LadderStep::StepNone => (index_floor, blend_ceiling, quality_gate.exclude_unscored),
+        LadderStep::StepNone => (index_floor, blend_ceiling, false),
     }
 }
 
