@@ -316,7 +316,68 @@ pub fn apply_free_quality_gate(
     models: &[crate::discovery::ModelEntry],
     gate: &crate::config::FreeQualityGate,
 ) -> QualityGateOutcome {
-    todo!("FASE GREEN: add-free-gate-lite")
+    use std::collections::HashSet;
+
+    // Degradación: catálogo sin ningún `coding_agent_index` ⇒ gate inactivo y
+    // la selección sigue el comportamiento free previo (orden de entrada).
+    if !models.iter().any(|m| m.coding_agent_index().is_some()) {
+        return QualityGateOutcome {
+            kept: models.to_vec(),
+            excluded: Vec::new(),
+            relaxed: false,
+        };
+    }
+
+    let mut kept: Vec<crate::discovery::ModelEntry> = Vec::new();
+    let mut excluded: Vec<(String, &'static str)> = Vec::new();
+    for m in models {
+        let idx = m.coding_agent_index();
+        if idx.is_none() {
+            if gate.exclude_unscored {
+                excluded.push((m.id.clone(), reasons::UNSCORED));
+            } else {
+                kept.push(m.clone());
+            }
+            continue;
+        }
+        let bypassed = gate
+            .bypass
+            .iter()
+            .any(|pattern| crate::classify::glob_matches(pattern, &m.id));
+        if !bypassed && idx < Some(gate.min_index) {
+            excluded.push((m.id.clone(), reasons::QUALITY_INDEX));
+        } else {
+            kept.push(m.clone());
+        }
+    }
+
+    // Escalera anti-desierto: si no queda ningún candidato elegible, admite
+    // los excluidos ordenados por idx descendente (no puntuados al final,
+    // orden de entrada estable). El gate nunca provoca 429/502 por sí solo.
+    if kept.is_empty() && !excluded.is_empty() {
+        let excluded_ids: HashSet<&str> = excluded.iter().map(|(id, _)| id.as_str()).collect();
+        let mut admitted: Vec<crate::discovery::ModelEntry> = models
+            .iter()
+            .filter(|m| excluded_ids.contains(m.id.as_str()))
+            .cloned()
+            .collect();
+        admitted.sort_by_key(|m| std::cmp::Reverse(m.coding_agent_index()));
+        return QualityGateOutcome {
+            kept: admitted,
+            excluded: Vec::new(),
+            relaxed: true,
+        };
+    }
+
+    // Ordenación por idx descendente, estable: a igualdad de idx (y los no
+    // puntuados al final) se conserva el orden de entrada = preferencias.
+    kept.sort_by_key(|m| std::cmp::Reverse(m.coding_agent_index()));
+
+    QualityGateOutcome {
+        kept,
+        excluded,
+        relaxed: false,
+    }
 }
 
 #[cfg(test)]

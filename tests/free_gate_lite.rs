@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use llm_gateway_rs::config::{load, FreeQualityGate};
+use llm_gateway_rs::config::{FreeQualityGate, load};
 use llm_gateway_rs::discovery::{ArtificialAnalysis, Benchmarks, ModelEntry};
 use llm_gateway_rs::free_gate::apply_free_quality_gate;
 
@@ -77,7 +77,9 @@ fn t2_unscored_pass_by_default() {
 
     let out2 = apply_free_quality_gate(&models, &gate(0, true, &[]));
     assert!(
-        out2.excluded.iter().any(|(id, reason)| id == "sin-idx" && *reason == "unscored"),
+        out2.excluded
+            .iter()
+            .any(|(id, reason)| id == "sin-idx" && *reason == "unscored"),
         "excluded={:?}",
         out2.excluded
     );
@@ -150,6 +152,8 @@ route:
         profile: code
         base_url: "https://openrouter.ai/api/v1"
         api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
 "#;
     let file = write_temp(yaml_a);
     let config = load(file.path()).expect("sin free_quality_gate debe cargar");

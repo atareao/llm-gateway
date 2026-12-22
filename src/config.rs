@@ -1016,6 +1016,15 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                         if backend.kind == BackendKind::OpenrouterPaid {
                             validate_quality_gate(&discovery.quality_gate, &route.name, backend)?;
                         }
+                        // Validación semántica del gate de calidad lite
+                        // para backends openrouter_free (change add-free-gate-lite).
+                        if backend.kind == BackendKind::OpenrouterFree {
+                            validate_free_quality_gate(
+                                &discovery.free_quality_gate,
+                                &route.name,
+                                backend,
+                            )?;
+                        }
                     }
 
                     let effective_ttl = backend
@@ -1131,6 +1140,25 @@ fn validate_quality_gate(
             backend.label(),
             quality_gate.blend.min_absolute,
             quality_gate.blend.max_absolute
+        );
+    }
+    Ok(())
+}
+
+/// Valida el gate de calidad lite `free_quality_gate` para backends
+/// `openrouter_free` (change `add-free-gate-lite`). Solo acota `min_index`
+/// al rango 0..=100; el resto de campos no tiene invariantes cruzadas.
+fn validate_free_quality_gate(
+    free_quality_gate: &FreeQualityGate,
+    route_name: &str,
+    backend: &Backend,
+) -> Result<()> {
+    if free_quality_gate.min_index > 100 {
+        bail!(
+            "config: la ruta '{}' backend '{}' tiene discovery.free_quality_gate.min_index ({}) > 100; el rango válido es 0..=100",
+            route_name,
+            backend.label(),
+            free_quality_gate.min_index
         );
     }
     Ok(())
