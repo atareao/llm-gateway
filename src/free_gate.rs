@@ -121,6 +121,12 @@ pub mod reasons {
     pub const PERSISTENT_BLACKLIST: &str = "persistent_blacklist";
     /// Modelo excluido por configuración (`discovery.overrides.exclude`).
     pub const CONFIG_EXCLUDE: &str = "config_exclude";
+    /// Puntuado con `coding_agent_index` bajo el suelo del gate lite.
+    pub const QUALITY_INDEX: &str = "quality_index";
+    /// Sin `coding_agent_index` con `exclude_unscored: true`.
+    pub const UNSCORED: &str = "unscored";
+    /// Escalera anti-desierto del gate lite admitió excluidos.
+    pub const QUALITY_GATE_RELAXED: &str = "quality_gate_relaxed";
 }
 
 /// Devuelve `true` si `id` está en la lista de exclusión por configuración.
@@ -287,6 +293,91 @@ pub fn order_by_preference(
             .then(left.2.cmp(&right.2))
     });
     keyed.into_iter().map(|(_, _, _, model)| model).collect()
+}
+
+/// Resultado de aplicar el gate de calidad lite (change `add-free-gate-lite`).
+#[derive(Debug, Default)]
+pub struct QualityGateOutcome {
+    /// Elegibles en el orden final: puntuados por idx descendente y, a
+    /// igualdad de idx, el orden de entrada (preferencias); no puntuados al final.
+    pub kept: Vec<crate::discovery::ModelEntry>,
+    /// Excluidos como `(id, reason)` para las métricas.
+    pub excluded: Vec<(String, &'static str)>,
+    /// `true` si la escalera anti-desierto admitió excluidos (pool vacío).
+    pub relaxed: bool,
+}
+
+/// Aplica el suelo de idx + ordenación por idx descendente del gate lite.
+///
+/// `models` llega ya ordenado por `order_by_preference` (ordenación estable).
+/// Semántica completa en «Gate de calidad lite del tier free»
+/// (`openspec/changes/add-free-gate-lite/specs/gateway/spec.md`).
+pub fn apply_free_quality_gate(
+    models: &[crate::discovery::ModelEntry],
+    gate: &crate::config::FreeQualityGate,
+) -> QualityGateOutcome {
+    use std::collections::HashSet;
+
+    // Degradación: catálogo sin ningún `coding_agent_index` ⇒ gate inactivo y
+    // la selección sigue el comportamiento free previo (orden de entrada).
+    if !models.iter().any(|m| m.coding_agent_index().is_some()) {
+        return QualityGateOutcome {
+            kept: models.to_vec(),
+            excluded: Vec::new(),
+            relaxed: false,
+        };
+    }
+
+    let mut kept: Vec<crate::discovery::ModelEntry> = Vec::new();
+    let mut excluded: Vec<(String, &'static str)> = Vec::new();
+    for m in models {
+        let idx = m.coding_agent_index();
+        if idx.is_none() {
+            if gate.exclude_unscored {
+                excluded.push((m.id.clone(), reasons::UNSCORED));
+            } else {
+                kept.push(m.clone());
+            }
+            continue;
+        }
+        let bypassed = gate
+            .bypass
+            .iter()
+            .any(|pattern| crate::classify::glob_matches(pattern, &m.id));
+        if !bypassed && idx < Some(gate.min_index) {
+            excluded.push((m.id.clone(), reasons::QUALITY_INDEX));
+        } else {
+            kept.push(m.clone());
+        }
+    }
+
+    // Escalera anti-desierto: si no queda ningún candidato elegible, admite
+    // los excluidos ordenados por idx descendente (no puntuados al final,
+    // orden de entrada estable). El gate nunca provoca 429/502 por sí solo.
+    if kept.is_empty() && !excluded.is_empty() {
+        let excluded_ids: HashSet<&str> = excluded.iter().map(|(id, _)| id.as_str()).collect();
+        let mut admitted: Vec<crate::discovery::ModelEntry> = models
+            .iter()
+            .filter(|m| excluded_ids.contains(m.id.as_str()))
+            .cloned()
+            .collect();
+        admitted.sort_by_key(|m| std::cmp::Reverse(m.coding_agent_index()));
+        return QualityGateOutcome {
+            kept: admitted,
+            excluded: Vec::new(),
+            relaxed: true,
+        };
+    }
+
+    // Ordenación por idx descendente, estable: a igualdad de idx (y los no
+    // puntuados al final) se conserva el orden de entrada = preferencias.
+    kept.sort_by_key(|m| std::cmp::Reverse(m.coding_agent_index()));
+
+    QualityGateOutcome {
+        kept,
+        excluded,
+        relaxed: false,
+    }
 }
 
 #[cfg(test)]

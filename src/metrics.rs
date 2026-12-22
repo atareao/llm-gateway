@@ -1429,6 +1429,7 @@ mod tests {
                         min_price_delta: 0.20,
                         rotation: false,
                         quality_gate: crate::config::QualityGate::default(),
+                        free_quality_gate: crate::config::FreeQualityGate::default(),
                     }),
                     warmup: None,
                 }],

@@ -160,7 +160,7 @@ pub fn matches_allow(model_id: &str, allow: &[String]) -> bool {
 ///
 /// Dos punteros con retroceso al último `*` visto: sin asignaciones por carácter
 /// y sin expresiones regulares.
-fn glob_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
