@@ -1,4 +1,9 @@
 # Changelog
+## [0.10.1] - 2026-12-22
+
+### Other
+
+- V0.11.0 — quality gate paid (#108) + failover 404 free (#105) (#110)
 ## [0.10.0] - 2026-12-12
 
 ### Bug Fixes
