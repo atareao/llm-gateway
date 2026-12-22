@@ -27,8 +27,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::classify::{
-    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, classify, classify_paid,
-    effective_blend_price, matches_allow,
+    COMPLETION_WEIGHT, ClassifyContext, GateThresholds, PROMPT_WEIGHT, PaidContext, classify,
+    compute_gate_thresholds, effective_blend_price, matches_allow,
 };
 use crate::config::{ClassifyOverrides, DEFAULT_REFRESH_INTERVAL_MS, GatewayConfig, Profile};
 use crate::metrics::Metrics;
@@ -53,7 +53,7 @@ pub const MAX_QUOTA_GATE: Duration = Duration::from_secs(24 * 60 * 60);
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
 
 /// Entrada del catálogo `GET /models` de OpenRouter.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ModelEntry {
     /// Identificador del modelo (p. ej. `deepseek/deepseek-r1:free`).
     pub id: String,
@@ -75,6 +75,36 @@ pub struct ModelEntry {
     /// Parámetros soportados por el modelo; se exige `tools` y `tool_choice`.
     #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
+    /// Metadatos de benchmarks del modelo (artificial analysis, etc.).
+    #[serde(default)]
+    pub benchmarks: Option<Benchmarks>,
+}
+
+impl ModelEntry {
+    /// Índice de agente codificador del benchmark Artificial Analysis.
+    /// Fuente de verdad: `benchmarks.artificial_analysis.coding_agent_index`.
+    pub fn coding_agent_index(&self) -> Option<u8> {
+        self.benchmarks
+            .as_ref()
+            .and_then(|b| b.artificial_analysis.as_ref())
+            .and_then(|aa| aa.coding_agent_index)
+    }
+}
+
+/// Metadatos de benchmarks extraídos del catálogo.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Benchmarks {
+    /// Índice de agente codificador del benchmark Artificial Analysis.
+    #[serde(default)]
+    pub artificial_analysis: Option<ArtificialAnalysis>,
+}
+
+/// Metadatos del benchmark Artificial Analysis.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArtificialAnalysis {
+    /// Índice de agente codificador (0-255). Ausente o no numérico → `None`.
+    #[serde(default)]
+    pub coding_agent_index: Option<u8>,
 }
 
 /// Identidad canónica de una entrada del catálogo: `canonical_slug` si está
@@ -1166,6 +1196,8 @@ struct DynamicBackend {
     criteria: crate::free_gate::Criteria,
     cooldown: Duration,
     overrides: Option<ClassifyOverrides>,
+    /// Gate de calidad para backends `openrouter_paid`.
+    quality_gate: crate::config::QualityGate,
     /// Tier dinámico del backend.
     tier: Tier,
     /// `true` si respeta el gate global de cuota diaria.
@@ -1217,6 +1249,21 @@ struct PaidSelection {
     blend: f64,
     /// Instante de la elección.
     chosen_at: Instant,
+}
+
+/// Umbrales del gate paid cacheados por backend `(route, backend)`.
+///
+/// El spec exige recalcular P25 (idx/blend → floor/ceiling) cada
+/// `recompute_interval_ms` y mantenerlos ESTABLES entre recálculos. El cache
+/// vive en `Registry` (caller de `classify_paid_detailed`) para conservar la
+/// pureza de `classify`: se computa con `compute_gate_thresholds` y se
+/// reutiliza mientras no expire el TTL; al expirar se recomputa del catálogo
+/// vigente. Clave por backend (no por catálogo) porque el intervalo y los
+/// clamps son configuración del backend.
+#[derive(Debug, Clone, Copy)]
+struct CachedGateThresholds {
+    thresholds: GateThresholds,
+    computed_at: Instant,
 }
 
 /// Resuelve los criterios de elegibilidad efectivos de un backend dinámico
@@ -1368,6 +1415,9 @@ pub struct Registry {
     paid_selections: RwLock<HashMap<(usize, usize), PaidSelection>>,
     /// Selección pegajosa por `(route, backend)` de los backends `openrouter_free`.
     free_selections: RwLock<HashMap<(usize, usize), String>>,
+    /// Umbrales del gate de calidad paid cacheados por backend. Se recalculan
+    /// como máximo cada `quality_gate.recompute_interval_ms` (spec).
+    paid_gate_thresholds: Mutex<HashMap<(usize, usize), CachedGateThresholds>>,
     /// Patrones de `allow` ya avisados como huérfanos, por `(base_url, patrón)`.
     ///
     /// Evita emitir el mismo aviso en cada expansión (hot path): un patrón solo
@@ -1462,6 +1512,9 @@ impl Registry {
                         .unwrap_or(Duration::from_millis(
                             crate::config::DEFAULT_BLACKLIST_COOLDOWN_MS,
                         )),
+                    quality_gate: discovery
+                        .map(|d| d.quality_gate.clone())
+                        .unwrap_or_default(),
                     overrides: discovery.and_then(|discovery| discovery.overrides.clone()),
                     tier,
                     respect_daily_quota: respect,
@@ -1502,6 +1555,7 @@ impl Registry {
             quota_targets,
             paid_selections: RwLock::new(HashMap::new()),
             free_selections: RwLock::new(HashMap::new()),
+            paid_gate_thresholds: Mutex::new(HashMap::new()),
             warned_allow_patterns: Mutex::new(HashSet::new()),
         }
     }
@@ -1841,6 +1895,51 @@ impl Registry {
         candidates
     }
 
+    /// Devuelve los umbrales del gate de calidad para el backend paid, usando
+    /// cache con TTL `recompute_interval`. Los umbrales (P25 idx/blend clamp)
+    /// se mantienen ESTABLES entre recálculos aunque el catálogo cambie, y se
+    /// recalculan cuando expira el intervalo (spec: `recompute_interval_ms`).
+    ///
+    /// `now` se inyecta para tests deterministas (sin dormir 24 h).
+    fn gate_thresholds_at(
+        &self,
+        route: usize,
+        backend: usize,
+        catalog: &[ModelEntry],
+        context: PaidContext<'_>,
+        recompute_interval: Duration,
+        now: Instant,
+    ) -> GateThresholds {
+        // Lectura rápida: si hay cache fresco, reutilizar.
+        if let Some(cached) = self
+            .paid_gate_thresholds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .copied()
+        {
+            if now.saturating_duration_since(cached.computed_at) < recompute_interval {
+                return cached.thresholds;
+            }
+        } else {
+            // no cache entry → recompute
+        }
+        // Recalcular fuera de ninguna semántica especial (cómputo puro, barato).
+        let thresholds = compute_gate_thresholds(catalog, context);
+        let mut map = self
+            .paid_gate_thresholds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(
+            (route, backend),
+            CachedGateThresholds {
+                thresholds,
+                computed_at: now,
+            },
+        );
+        thresholds
+    }
+
     /// Expansión del tier de pago: lista curada, orden por precio y selección
     /// pegajosa con histéresis, sin rotación.
     ///
@@ -1877,11 +1976,41 @@ impl Registry {
             .collect();
         let context = PaidContext::with_cost_markup(
             Some(entry.criteria.min_context),
-            &entry.allow,
+            &entry.quality_gate,
+            entry.overrides.as_ref(),
             entry.cost_markup,
         );
-        let eligible_entries: Vec<ModelEntry> = classify_paid(catalog, context)
-            .into_iter()
+        let now = Instant::now();
+        let recompute_interval = Duration::from_millis(entry.quality_gate.recompute_interval_ms);
+        let thresholds =
+            self.gate_thresholds_at(route, backend, catalog, context, recompute_interval, now);
+        let gate_outcome =
+            crate::classify::classify_paid_detailed(catalog, context, Some(thresholds));
+        // Métricas de exclusión del gate de calidad paid (reason labels del contrato).
+        // Se materializan aquí (punto de expansión) porque aquí se tiene el catálogo
+        // completo, el contexto del backend y acceso a Metrics; classify_paid_detailed
+        // es pura y devuelve las decisiones sin side-effects.
+        for decision in &gate_outcome.decisions {
+            self.metrics
+                .record_candidate_exclusion(decision.reason.as_str(), 1);
+        }
+        // "Cada paso registra reason=quality_gate_relaxed" (spec): cuando la escalera
+        // se activa, contamos un evento por paso relajado (1..=3).
+        if gate_outcome.ladder_step > 0 && gate_outcome.ladder_step < 4 {
+            self.metrics.record_candidate_exclusion(
+                crate::classify::PaidGateReason::QualityGateRelaxed.as_str(),
+                gate_outcome.ladder_step as u64,
+            );
+        } else if gate_outcome.ladder_step == 4 {
+            // Last-resort (base sin filtro): registramos como 3 pasos relajados.
+            self.metrics.record_candidate_exclusion(
+                crate::classify::PaidGateReason::QualityGateRelaxed.as_str(),
+                3,
+            );
+        }
+        let eligible_entries: Vec<ModelEntry> = gate_outcome
+            .ordered
+            .iter()
             .filter_map(|id| by_id.get(id.as_str()).copied().cloned())
             .collect();
         // Blacklist antes del dedup (purga cooldowns) para no perder el grupo
@@ -2262,6 +2391,7 @@ mod tests {
                 completion: Some(completion),
             }),
             supported_parameters: Some(params.iter().map(|p| (*p).to_owned()).collect()),
+            ..Default::default()
         }
     }
 
@@ -2273,6 +2403,49 @@ mod tests {
             context_length: Some(context_length),
             ..entry(id, params, json!("0"), json!("0"))
         }
+    }
+
+    /// Prueba de parseo de `coding_agent_index` desde JSON anidado
+    /// `benchmarks.artificial_analysis.coding_agent_index`.
+    #[test]
+    fn coding_agent_index_from_nested_benchmarks() {
+        // Caso con índice presente (fuente de verdad única: benchmarks)
+        let model_with_idx = ModelEntry {
+            benchmarks: Some(Benchmarks {
+                artificial_analysis: Some(ArtificialAnalysis {
+                    coding_agent_index: Some(99),
+                }),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(model_with_idx.coding_agent_index(), Some(99));
+
+        // Caso sin índice (None por default)
+        let model_no_idx = ModelEntry::default();
+        assert_eq!(model_no_idx.coding_agent_index(), None);
+
+        // Caso con null (debe ser None)
+        let model_null_idx = serde_json::from_str::<ModelEntry>(
+            r#"{"id":"x/y", "benchmarks": {"artificial_analysis": {"coding_agent_index": null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(model_null_idx.coding_agent_index(), None);
+        assert_eq!(
+            model_null_idx
+                .benchmarks
+                .unwrap()
+                .artificial_analysis
+                .unwrap()
+                .coding_agent_index,
+            None
+        );
+
+        // Parseo desde JSON realista
+        let parsed = serde_json::from_str::<ModelEntry>(
+            r#"{"id":"x/y", "benchmarks": {"artificial_analysis": {"coding_agent_index": 42}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.coding_agent_index(), Some(42));
     }
 
     #[test]
@@ -3193,6 +3366,7 @@ route:
                 completion: Some(json!(completion)),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
@@ -3249,36 +3423,24 @@ route:
         );
     }
 
-    /// Scenario: Sin coincidencias con la lista curada el backend aporta cero
-    /// candidatos.
+    /// `discovery.allow` está deprecado para paid: se ignora y el quality_gate cura.
+    /// Sin puntuaciones en catálogo: el gate queda inactivo y se admiten
+    /// modelos estructuralmente elegibles (no se filtra por idx/unscored/blend-cap).
     #[tokio::test]
-    async fn paid_expand_with_unmatched_pattern_returns_no_candidates() {
+    async fn paid_expand_without_scores_gate_inactive() {
         let _guard = blacklist_gauge_guard();
-        let registry = paid_registry(
-            PAID_BASE,
-            "          allow: [\"lab-inexistente/modelo-x\"]\n",
-            vec![paid_cheap()],
-        );
+        let registry = paid_registry(PAID_BASE, "", vec![paid_cheap()]);
 
+        let ids = registry.expand(0, 0, None).await;
+        // Gate inactive: structurally eligible model is admitted
         assert!(
-            registry.expand(0, 0, None).await.is_empty(),
-            "un patrón huérfano no aporta candidatos"
+            !ids.is_empty(),
+            "sin puntuaciones el gate debe estar inactivo y admitir al menos un modelo"
         );
-    }
-
-    /// Scenario 5.7: sin `allow` el backend de pago aporta cero candidatos.
-    #[tokio::test]
-    async fn paid_expand_without_allow_returns_no_candidates() {
-        let _guard = blacklist_gauge_guard();
-        let registry = paid_registry(
-            PAID_BASE,
-            "          min_context: 1000\n",
-            vec![paid_cheap()],
-        );
-
-        assert!(
-            registry.expand(0, 0, None).await.is_empty(),
-            "sin lista curada no hay candidatos de pago"
+        assert_eq!(
+            ids[0],
+            "acme/flash-a".to_owned(),
+            "modelo estructuralmente elegible debe ser admitido cuando gate está inactivo"
         );
     }
 
@@ -3921,6 +4083,7 @@ route:
                 completion: Some(completion),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
@@ -3934,6 +4097,7 @@ route:
             context_length: Some(8_000),
             pricing: None,
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 

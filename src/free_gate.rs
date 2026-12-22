@@ -309,6 +309,7 @@ mod tests {
                 completion: Some(json!("0")),
             }),
             supported_parameters: Some(params.iter().map(|p| (*p).to_owned()).collect()),
+            ..Default::default()
         }
     }
 
