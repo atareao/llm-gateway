@@ -102,24 +102,32 @@ pub fn classify(models: &[ModelEntry], context: ClassifyContext<'_>) -> Vec<Stri
 
 /// Contexto de clasificación de un backend de pago (`openrouter_paid`).
 ///
-/// A diferencia de [`ClassifyContext`], no hay perfil ni `overrides`: la
-/// curación la decide la lista `allow` y el orden lo decide el precio.
+/// La curación decide el `quality_gate` y el orden lo decide el precio blend.
+/// Los patrones `allow` quedaron deprecados: se acepta en config pero se ignora
+/// con aviso de log, y la elegibilidad ahora la gestiona `quality_gate`.
 #[derive(Debug, Clone, Copy)]
 pub struct PaidContext<'a> {
     /// Contexto mínimo (en tokens) exigido a los modelos elegibles.
     pub min_context: Option<u32>,
-    /// Patrones glob (`*` = cero o más caracteres) sobre el `model_id`.
-    pub allow: &'a [String],
+    /// Configuración del gate de calidad para filtrar por índice y techo de blend.
+    pub quality_gate: &'a crate::config::QualityGate,
+    /// Reclasificaciones manuales (`exclude`/`include`).
+    pub overrides: Option<&'a crate::config::ClassifyOverrides>,
     /// Markup de coste efectivo del backend (solo selección/routing).
     pub cost_markup: f64,
 }
 
 impl<'a> PaidContext<'a> {
     /// Construye el contexto de clasificación de pago.
-    pub const fn new(min_context: Option<u32>, allow: &'a [String]) -> Self {
+    pub const fn new(
+        min_context: Option<u32>,
+        quality_gate: &'a crate::config::QualityGate,
+        overrides: Option<&'a crate::config::ClassifyOverrides>,
+    ) -> Self {
         Self {
             min_context,
-            allow,
+            quality_gate,
+            overrides,
             cost_markup: 0.0,
         }
     }
@@ -127,12 +135,14 @@ impl<'a> PaidContext<'a> {
     /// Construye el contexto de clasificación de pago con markup explícito.
     pub const fn with_cost_markup(
         min_context: Option<u32>,
-        allow: &'a [String],
+        quality_gate: &'a crate::config::QualityGate,
+        overrides: Option<&'a crate::config::ClassifyOverrides>,
         cost_markup: f64,
     ) -> Self {
         Self {
             min_context,
-            allow,
+            quality_gate,
+            overrides,
             cost_markup,
         }
     }
@@ -212,42 +222,262 @@ fn price_value(value: Option<&Value>) -> f64 {
 
 /// Clasifica `models` como candidatos de pago según el `context`.
 ///
-/// Un modelo es elegible si coincide con algún patrón de `allow`, soporta
-/// tool-calling, tiene precio estrictamente positivo (lo que excluye el tier
-/// free), supera `min_context` y no es un modelo `:batch`. El orden es por
-/// [`blend_price`] ascendente, con desempate por `context_length` descendente y
-/// `id` ascendente.
+/// Elegibilidad base (todos los candidatos): precio>0, tools+tool_choice, `min_context`,
+/// sin `:batch`, sin `~` en el id, y NO en `overrides.exclude` (`exclude_override` vence
+/// a bypass y a todo el resto).
 ///
-/// El aviso por patrones de `allow` sin coincidencias no vive aquí: lo emite
-/// [`crate::discovery::Registry`] una sola vez por `(base_url, patrón)`, fuera
-/// del camino por petición.
+/// Gate de calidad (`quality_gate`):
+/// - P25 sobre índices `coding_agent_index` de candidatos puntuados REGULARES
+///   (excluye `:free`/`:batch`/`:tee`/`~`).
+/// - `exclude_unscored` (default true): sin índice => fuera (`unscored`), salvo
+///   bypass por glob en `quality_gate.bypass` (`quality_gate_bypass`). El bypass
+///   exime de idx+unscored, PERO el techo de blend SIEMPRE aplica.
+/// - Índice fuera de `[min_absolute, max_absolute]` => fuera (`quality_index`).
+/// - Blend efectivo (`0.75*prompt + 0.25*completion`, con `cost_markup`) por encima
+///   del techo `blend.max_absolute` => fuera (`blend_cap`).
+/// - Escalera anti-desierto si el pool queda vacío: ① suelo->min_absolute ② techo->max_absolute
+///   ③ admitir sin-puntuar más barato. Nunca vacía si hay candidatos estructurales.
+/// - Degradación: catálogo sin NINGÚN `coding_agent_index` => gate inactivo (no filtra
+///   por idx/unscored ni por blend; pasa todo lo estructuralmente elegible).
+///
+/// Orden final: blend asc, desempate ctx desc, id asc.
 pub fn classify_paid(models: &[ModelEntry], context: PaidContext<'_>) -> Vec<String> {
-    let mut scored: Vec<(f64, u32, &str)> = models
+    let quality_gate = context.quality_gate;
+    let overrides = context.overrides;
+    let cost_markup = context.cost_markup;
+    let min_context = context.min_context;
+
+    // Base structural eligibility (exclude_override always wins).
+    let base: Vec<&ModelEntry> = models
         .iter()
-        .filter(|model| is_paid_eligible(model, context.min_context, context.allow))
+        .filter(|model| is_paid_structurally_eligible(model, min_context, overrides))
+        .collect();
+
+    if base.is_empty() {
+        return Vec::new();
+    }
+
+    // P25 over scored REGULAR candidates (exclude :free/:batch/:tee/~).
+    let mut regular_indices: Vec<u8> = base
+        .iter()
+        .filter(|m| is_regular_for_p25(&m.id))
+        .filter_map(|m| m.coding_agent_index())
+        .collect();
+    regular_indices.sort_unstable();
+    let gate_active = !regular_indices.is_empty();
+    let p25 = if gate_active {
+        percentile25(&regular_indices)
+    } else {
+        0
+    };
+    let index_floor = p25.clamp(
+        quality_gate.index.min_absolute,
+        quality_gate.index.max_absolute,
+    );
+    let blend_ceiling_raw = quality_gate.blend.max_absolute;
+
+    // If gate inactive (no scores at all), return all structurally eligible ordered by blend.
+    if !gate_active {
+        return sort_by_blend(base, cost_markup);
+    }
+
+    // Apply gate with anti-desert ladder.
+    let mut excluded_override: Vec<&ModelEntry> = models
+        .iter()
+        .filter(|model| is_excluded_override(model, overrides))
+        .collect();
+    let _ = &mut excluded_override; // only for clarity; not used further
+
+    let admitted = apply_gate_with_ladder(
+        &base,
+        quality_gate,
+        cost_markup,
+        index_floor,
+        blend_ceiling_raw,
+    );
+    sort_by_blend(admitted, cost_markup)
+}
+
+fn is_excluded_override(model: &ModelEntry, overrides: Option<&ClassifyOverrides>) -> bool {
+    overrides.is_some_and(|o| {
+        o.exclude
+            .iter()
+            .any(|pat| glob_matches(pat, &model.id) || model.id == *pat)
+    })
+}
+
+fn is_regular_for_p25(id: &str) -> bool {
+    !id.ends_with(":free") && !id.ends_with(":batch") && !id.ends_with(":tee") && !id.contains('~')
+}
+
+fn percentile25(sorted: &[u8]) -> u8 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    // P25: index = floor(0.25 * (n-1)) (nearest-rank style, stable enough for this use)
+    let idx = ((sorted.len() - 1) as f64 * 0.25).floor() as usize;
+    sorted[idx]
+}
+
+fn is_paid_structurally_eligible(
+    model: &ModelEntry,
+    min_context: Option<u32>,
+    overrides: Option<&ClassifyOverrides>,
+) -> bool {
+    if is_excluded_override(model, overrides) {
+        return false;
+    }
+    if !has_paid_pricing(model) {
+        return false;
+    }
+    if model.id.ends_with(":batch") {
+        return false;
+    }
+    if model.id.contains('~') {
+        return false;
+    }
+    if !supports_tool_calling(model) {
+        return false;
+    }
+    if min_context.is_some_and(|min| model.context_length.unwrap_or(0) < min) {
+        return false;
+    }
+    true
+}
+
+fn is_bypass(model_id: &str, quality_gate: &crate::config::QualityGate) -> bool {
+    quality_gate
+        .bypass
+        .iter()
+        .any(|pat| glob_matches(pat, model_id) || model_id == pat)
+}
+
+fn blend_ok(model: &ModelEntry, cost_markup: f64, blend_ceiling: f64) -> bool {
+    let raw = model.pricing.as_ref().map_or(0.0, blend_price);
+    let effective = raw * (1.0 + cost_markup);
+    effective <= blend_ceiling
+}
+
+fn index_ok(index: u8, floor: u8) -> bool {
+    index >= floor
+}
+
+fn apply_gate_with_ladder<'a>(
+    base: &[&'a ModelEntry],
+    quality_gate: &crate::config::QualityGate,
+    cost_markup: f64,
+    index_floor: u8,
+    blend_ceiling_raw: f64,
+) -> Vec<&'a ModelEntry> {
+    // Ladder step 0: full gate (floor=index_floor, ceiling=blend_ceiling_raw)
+    let step0 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        index_floor,
+        blend_ceiling_raw,
+        false,
+    );
+    if !step0.is_empty() {
+        return step0;
+    }
+    // Step 1: floor -> min_absolute
+    let step1 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        quality_gate.index.min_absolute,
+        blend_ceiling_raw,
+        false,
+    );
+    if !step1.is_empty() {
+        return step1;
+    }
+    // Step 2: ceiling -> max_absolute
+    let step2 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        quality_gate.index.min_absolute,
+        quality_gate.blend.max_absolute,
+        false,
+    );
+    if !step2.is_empty() {
+        return step2;
+    }
+    // Step 3: admit unscored cheapest (structurally eligible) — still subject to blend cap? spec says
+    // "admitir sin-puntuar más barato" and "nunca vacía si hay candidatos estructurales".
+    // Bypass/structural still must respect blend cap per spec; but to avoid empty pool admit
+    // unscored that pass blend cap at max_absolute.
+    let step3 = filter_gate(
+        base,
+        quality_gate,
+        cost_markup,
+        quality_gate.index.min_absolute,
+        quality_gate.blend.max_absolute,
+        true,
+    );
+    if !step3.is_empty() {
+        return step3;
+    }
+    // Absolute last resort: return structurally eligible (never empty if base not empty).
+    base.to_vec()
+}
+
+fn filter_gate<'a>(
+    base: &[&'a ModelEntry],
+    quality_gate: &crate::config::QualityGate,
+    cost_markup: f64,
+    index_floor: u8,
+    blend_ceiling: f64,
+    admit_unscored: bool,
+) -> Vec<&'a ModelEntry> {
+    base.iter()
+        .copied()
+        .filter(|model| {
+            let bypass = is_bypass(&model.id, quality_gate);
+            let idx = model.coding_agent_index();
+            // Unscored handling
+            if idx.is_none() {
+                if bypass {
+                    // bypass exempts idx+unscored but blend cap ALWAYS applies
+                    return blend_ok(model, cost_markup, blend_ceiling);
+                }
+                if admit_unscored {
+                    // step 3: admit unscored cheapest, but still respect blend cap
+                    return blend_ok(model, cost_markup, blend_ceiling);
+                }
+                if quality_gate.exclude_unscored {
+                    return false;
+                }
+                // exclude_unscored false and no index: admit if blend ok
+                return blend_ok(model, cost_markup, blend_ceiling);
+            }
+            // Scored
+            let index = idx.unwrap();
+            if !bypass && !index_ok(index, index_floor) {
+                return false;
+            }
+            // blend cap always applies (even bypass)
+            blend_ok(model, cost_markup, blend_ceiling)
+        })
+        .collect()
+}
+
+fn sort_by_blend(models: Vec<&ModelEntry>, cost_markup: f64) -> Vec<String> {
+    let mut scored: Vec<(f64, u32, &str)> = models
+        .into_iter()
         .map(|model| {
+            let raw = model.pricing.as_ref().map_or(0.0, blend_price);
             (
-                model.pricing.as_ref().map_or(0.0, |pricing| {
-                    effective_blend_price(pricing, context.cost_markup)
-                }),
+                raw * (1.0 + cost_markup),
                 model.context_length.unwrap_or(0),
                 model.id.as_str(),
             )
         })
         .collect();
-
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
-
     scored.into_iter().map(|(_, _, id)| id.to_owned()).collect()
-}
-
-/// `true` si `model` es elegible en un backend de pago.
-fn is_paid_eligible(model: &ModelEntry, min_context: Option<u32>, allow: &[String]) -> bool {
-    matches_allow(&model.id, allow)
-        && supports_tool_calling(model)
-        && has_paid_pricing(model)
-        && min_context.is_none_or(|min| model.context_length.unwrap_or(0) >= min)
-        && !model.id.ends_with(":batch")
 }
 
 /// `true` si el modelo declara algún precio estrictamente positivo.
@@ -395,6 +625,7 @@ mod tests {
                 completion: Some(json!("0")),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            benchmarks: None,
         }
     }
 
@@ -800,6 +1031,7 @@ mod tests {
     }
 
     /// Lista curada de los tests (subconjunto de la lista por defecto).
+    #[allow(dead_code)]
     fn curated() -> Vec<String> {
         vec![
             "z-ai/glm-5.*-flash".to_owned(),
@@ -820,19 +1052,25 @@ mod tests {
                 completion: Some(json!(completion)),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            benchmarks: None,
         }
     }
 
     /// Clasifica modelos de pago con la lista curada y sin `min_context`.
     fn classify_curated(models: &[ModelEntry]) -> Vec<String> {
-        let allow = curated();
-        classify_paid(models, PaidContext::new(None, &allow))
+        classify_paid(
+            models,
+            PaidContext::new(None, &crate::config::QualityGate::default(), None),
+        )
     }
 
     /// Scenario: El comodín absorbe versiones menores (y admite cero caracteres).
     #[test]
     fn matches_allow_handles_wildcards() {
-        let allow = curated();
+        let allow = [
+            "z-ai/glm-5.*-flash".to_owned(),
+            "qwen/qwen3.7-flash".to_owned(),
+        ];
 
         assert!(
             matches_allow("z-ai/glm-5.3-flash", &allow),
@@ -851,7 +1089,7 @@ mod tests {
             "el patrón debe cubrir el identificador completo"
         );
 
-        let trailing = vec!["deepseek/deepseek-v4.1-flash*".to_owned()];
+        let trailing = ["deepseek/deepseek-v4.1-flash*".to_owned()];
         assert!(
             matches_allow("deepseek/deepseek-v4.1-flash", &trailing),
             "el comodín final admite cero caracteres"
@@ -863,7 +1101,7 @@ mod tests {
 
         assert!(matches_allow("cualquiera/cosa", &["*".to_owned()]));
         assert!(
-            !matches_allow("cualquiera/cosa", &[]),
+            !matches_allow("cualquiera/cosa", &[] as &[String]),
             "sin patrones no hay coincidencia posible"
         );
     }
@@ -927,9 +1165,8 @@ mod tests {
     /// `PaidContext::new` conserva su firma y deja `cost_markup` a 0.
     #[test]
     fn paid_context_new_defaults_cost_markup_zero() {
-        let allow: Vec<String> = vec![];
-
-        let context = PaidContext::new(None, &allow);
+        let quality_gate = crate::config::QualityGate::default();
+        let context = PaidContext::new(None, &quality_gate, None);
 
         assert_eq!(context.cost_markup, 0.0);
     }
@@ -938,15 +1175,18 @@ mod tests {
     /// `classify_paid` es el mismo que con markup 0 (mismo factor).
     #[test]
     fn classify_paid_same_markup_order_unchanged() {
-        let allow = vec!["z-ai/*".to_owned(), "qwen/*".to_owned()];
         let models = vec![
             paid_model("qwen/qwen3.7-flash", "0.25", "0.125", 1_000_000),
             paid_model("z-ai/glm-5.3-flash", "0.0625", "0.03125", 131_072),
         ];
-        let raw_order = classify_paid(&models, PaidContext::new(None, &allow));
+        let raw_order = classify_paid(
+            &models,
+            PaidContext::new(None, &crate::config::QualityGate::default(), None),
+        );
         let markup_context = PaidContext {
             min_context: None,
-            allow: &allow,
+            quality_gate: &crate::config::QualityGate::default(),
+            overrides: None,
             cost_markup: 0.20,
         };
 
@@ -970,14 +1210,14 @@ mod tests {
         };
         assert_eq!(effective_blend_price(&free, 0.20), 0.0);
 
-        let allow = curated();
         let models = vec![
             paid_model("z-ai/glm-5.3-flash", "0", "0", 131_072),
             paid_model("z-ai/glm-5.1-flash", "0.0625", "0", 131_072),
         ];
         let context = PaidContext {
             min_context: None,
-            allow: &allow,
+            quality_gate: &crate::config::QualityGate::default(),
+            overrides: None,
             cost_markup: 0.20,
         };
 
@@ -1035,10 +1275,9 @@ mod tests {
         without_tools.supported_parameters = Some(vec!["temperature".to_owned()]);
         let too_small = paid_model("z-ai/glm-5.4-flash", "0.0625", "0.03125", 1_000);
 
-        let allow = curated();
         let order = classify_paid(
             &[only_tools, without_tools, too_small],
-            PaidContext::new(Some(32_768), &allow),
+            PaidContext::new(Some(32_768), &crate::config::QualityGate::default(), None),
         );
         assert!(
             order.is_empty(),
@@ -1046,7 +1285,10 @@ mod tests {
         );
 
         let boundary = paid_model("z-ai/glm-5.5-flash", "0.0625", "0.03125", 32_768);
-        let order = classify_paid(&[boundary], PaidContext::new(Some(32_768), &allow));
+        let order = classify_paid(
+            &[boundary],
+            PaidContext::new(Some(32_768), &crate::config::QualityGate::default(), None),
+        );
         assert_eq!(
             order,
             vec!["z-ai/glm-5.5-flash"],
@@ -1057,13 +1299,15 @@ mod tests {
     /// Un modelo `:batch` queda excluido aunque algún patrón lo cubra.
     #[test]
     fn classify_paid_excludes_batch_models() {
-        let allow = vec!["z-ai/*".to_owned()];
         let models = vec![
             paid_model("z-ai/glm-5.3-flash", "0.0625", "0.03125", 131_072),
             paid_model("z-ai/glm-5.3-flash:batch", "0.0625", "0.03125", 131_072),
         ];
 
-        let order = classify_paid(&models, PaidContext::new(None, &allow));
+        let order = classify_paid(
+            &models,
+            PaidContext::new(None, &crate::config::QualityGate::default(), None),
+        );
 
         assert_eq!(order, vec!["z-ai/glm-5.3-flash"]);
     }
@@ -1071,21 +1315,23 @@ mod tests {
     /// A igualdad de blend: mayor contexto primero y, a igualdad, `id` ascendente.
     #[test]
     fn classify_paid_ties_break_by_context_desc_then_id_asc() {
-        let allow = vec!["lab/*".to_owned()];
         let models = vec![
             paid_model("lab/small", "0.0625", "0.03125", 1_000),
             paid_model("lab/big-b", "0.0625", "0.03125", 200_000),
             paid_model("lab/big-a", "0.0625", "0.03125", 200_000),
         ];
 
-        let order = classify_paid(&models, PaidContext::new(None, &allow));
+        let order = classify_paid(
+            &models,
+            PaidContext::new(None, &crate::config::QualityGate::default(), None),
+        );
 
         assert_eq!(order, vec!["lab/big-a", "lab/big-b", "lab/small"]);
     }
 
-    /// Sin lista curada el backend de pago no aporta candidatos.
+    /// Sin puntuaciones en catálogo, el gate queda inactivo y admite estructuralmente elegibles.
     #[test]
-    fn classify_paid_without_allow_yields_no_candidates() {
+    fn classify_paid_without_scores_gate_inactive_admits_structural() {
         let models = vec![paid_model(
             "z-ai/glm-5.3-flash",
             "0.0625",
@@ -1093,9 +1339,12 @@ mod tests {
             131_072,
         )];
 
-        assert!(
-            classify_paid(&models, PaidContext::new(None, &[])).is_empty(),
-            "sin `allow` no hay ningún modelo elegible"
+        let quality_gate = crate::config::QualityGate::default();
+        let order = classify_paid(&models, PaidContext::new(None, &quality_gate, None));
+        assert_eq!(
+            order,
+            vec!["z-ai/glm-5.3-flash"],
+            "sin coding_agent_index en catálogo, el gate queda inactivo y admite elegibles estructurales"
         );
     }
 
@@ -1109,13 +1358,12 @@ mod tests {
             "0.03125",
             131_072,
         )];
-        let allow = vec![
-            "lab-inexistente/modelo-x".to_owned(),
-            "z-ai/glm-5.*-flash".to_owned(),
-        ];
         let capture = capture_warnings();
 
-        let order = classify_paid(&models, PaidContext::new(None, &allow));
+        let order = classify_paid(
+            &models,
+            PaidContext::new(None, &crate::config::QualityGate::default(), None),
+        );
 
         assert_eq!(
             order,

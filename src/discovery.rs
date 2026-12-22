@@ -53,7 +53,7 @@ pub const MAX_QUOTA_GATE: Duration = Duration::from_secs(24 * 60 * 60);
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
 
 /// Entrada del catálogo `GET /models` de OpenRouter.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ModelEntry {
     /// Identificador del modelo (p. ej. `deepseek/deepseek-r1:free`).
     pub id: String,
@@ -75,6 +75,36 @@ pub struct ModelEntry {
     /// Parámetros soportados por el modelo; se exige `tools` y `tool_choice`.
     #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
+    /// Metadatos de benchmarks del modelo (artificial analysis, etc.).
+    #[serde(default)]
+    pub benchmarks: Option<Benchmarks>,
+}
+
+impl ModelEntry {
+    /// Índice de agente codificador del benchmark Artificial Analysis.
+    /// Fuente de verdad: `benchmarks.artificial_analysis.coding_agent_index`.
+    pub fn coding_agent_index(&self) -> Option<u8> {
+        self.benchmarks
+            .as_ref()
+            .and_then(|b| b.artificial_analysis.as_ref())
+            .and_then(|aa| aa.coding_agent_index)
+    }
+}
+
+/// Metadatos de benchmarks extraídos del catálogo.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Benchmarks {
+    /// Índice de agente codificador del benchmark Artificial Analysis.
+    #[serde(default)]
+    pub artificial_analysis: Option<ArtificialAnalysis>,
+}
+
+/// Metadatos del benchmark Artificial Analysis.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArtificialAnalysis {
+    /// Índice de agente codificador (0-255). Ausente o no numérico → `None`.
+    #[serde(default)]
+    pub coding_agent_index: Option<u8>,
 }
 
 /// Identidad canónica de una entrada del catálogo: `canonical_slug` si está
@@ -1166,6 +1196,8 @@ struct DynamicBackend {
     criteria: crate::free_gate::Criteria,
     cooldown: Duration,
     overrides: Option<ClassifyOverrides>,
+    /// Gate de calidad para backends `openrouter_paid`.
+    quality_gate: crate::config::QualityGate,
     /// Tier dinámico del backend.
     tier: Tier,
     /// `true` si respeta el gate global de cuota diaria.
@@ -1462,6 +1494,9 @@ impl Registry {
                         .unwrap_or(Duration::from_millis(
                             crate::config::DEFAULT_BLACKLIST_COOLDOWN_MS,
                         )),
+                    quality_gate: discovery
+                        .map(|d| d.quality_gate.clone())
+                        .unwrap_or_default(),
                     overrides: discovery.and_then(|discovery| discovery.overrides.clone()),
                     tier,
                     respect_daily_quota: respect,
@@ -1877,7 +1912,8 @@ impl Registry {
             .collect();
         let context = PaidContext::with_cost_markup(
             Some(entry.criteria.min_context),
-            &entry.allow,
+            &entry.quality_gate,
+            entry.overrides.as_ref(),
             entry.cost_markup,
         );
         let eligible_entries: Vec<ModelEntry> = classify_paid(catalog, context)
@@ -2262,6 +2298,7 @@ mod tests {
                 completion: Some(completion),
             }),
             supported_parameters: Some(params.iter().map(|p| (*p).to_owned()).collect()),
+            ..Default::default()
         }
     }
 
@@ -2273,6 +2310,49 @@ mod tests {
             context_length: Some(context_length),
             ..entry(id, params, json!("0"), json!("0"))
         }
+    }
+
+    /// Prueba de parseo de `coding_agent_index` desde JSON anidado
+    /// `benchmarks.artificial_analysis.coding_agent_index`.
+    #[test]
+    fn coding_agent_index_from_nested_benchmarks() {
+        // Caso con índice presente (fuente de verdad única: benchmarks)
+        let model_with_idx = ModelEntry {
+            benchmarks: Some(Benchmarks {
+                artificial_analysis: Some(ArtificialAnalysis {
+                    coding_agent_index: Some(99),
+                }),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(model_with_idx.coding_agent_index(), Some(99));
+
+        // Caso sin índice (None por default)
+        let model_no_idx = ModelEntry::default();
+        assert_eq!(model_no_idx.coding_agent_index(), None);
+
+        // Caso con null (debe ser None)
+        let model_null_idx = serde_json::from_str::<ModelEntry>(
+            r#"{"id":"x/y", "benchmarks": {"artificial_analysis": {"coding_agent_index": null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(model_null_idx.coding_agent_index(), None);
+        assert_eq!(
+            model_null_idx
+                .benchmarks
+                .unwrap()
+                .artificial_analysis
+                .unwrap()
+                .coding_agent_index,
+            None
+        );
+
+        // Parseo desde JSON realista
+        let parsed = serde_json::from_str::<ModelEntry>(
+            r#"{"id":"x/y", "benchmarks": {"artificial_analysis": {"coding_agent_index": 42}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.coding_agent_index(), Some(42));
     }
 
     #[test]
@@ -3193,6 +3273,7 @@ route:
                 completion: Some(json!(completion)),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
@@ -3249,36 +3330,24 @@ route:
         );
     }
 
-    /// Scenario: Sin coincidencias con la lista curada el backend aporta cero
-    /// candidatos.
+    /// `discovery.allow` está deprecado para paid: se ignora y el quality_gate cura.
+    /// Sin puntuaciones en catálogo: el gate queda inactivo y se admiten
+    /// modelos estructuralmente elegibles (no se filtra por idx/unscored/blend-cap).
     #[tokio::test]
-    async fn paid_expand_with_unmatched_pattern_returns_no_candidates() {
+    async fn paid_expand_without_scores_gate_inactive() {
         let _guard = blacklist_gauge_guard();
-        let registry = paid_registry(
-            PAID_BASE,
-            "          allow: [\"lab-inexistente/modelo-x\"]\n",
-            vec![paid_cheap()],
-        );
+        let registry = paid_registry(PAID_BASE, "", vec![paid_cheap()]);
 
+        let ids = registry.expand(0, 0, None).await;
+        // Gate inactive: structurally eligible model is admitted
         assert!(
-            registry.expand(0, 0, None).await.is_empty(),
-            "un patrón huérfano no aporta candidatos"
+            !ids.is_empty(),
+            "sin puntuaciones el gate debe estar inactivo y admitir al menos un modelo"
         );
-    }
-
-    /// Scenario 5.7: sin `allow` el backend de pago aporta cero candidatos.
-    #[tokio::test]
-    async fn paid_expand_without_allow_returns_no_candidates() {
-        let _guard = blacklist_gauge_guard();
-        let registry = paid_registry(
-            PAID_BASE,
-            "          min_context: 1000\n",
-            vec![paid_cheap()],
-        );
-
-        assert!(
-            registry.expand(0, 0, None).await.is_empty(),
-            "sin lista curada no hay candidatos de pago"
+        assert_eq!(
+            ids[0],
+            "acme/flash-a".to_owned(),
+            "modelo estructuralmente elegible debe ser admitido cuando gate está inactivo"
         );
     }
 
@@ -3921,6 +3990,7 @@ route:
                 completion: Some(completion),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
@@ -3934,6 +4004,7 @@ route:
             context_length: Some(8_000),
             pricing: None,
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 

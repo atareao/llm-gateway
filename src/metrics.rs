@@ -1428,6 +1428,7 @@ mod tests {
                         eligibility: None,
                         min_price_delta: 0.20,
                         rotation: false,
+                        quality_gate: crate::config::QualityGate::default(),
                     }),
                     warmup: None,
                 }],

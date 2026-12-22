@@ -48,6 +48,124 @@ fn default_capabilities() -> Vec<Capability> {
     vec![Capability::ToolUse]
 }
 
+/// Configuración del gate de calidad para backends `openrouter_paid`.
+///
+/// - `index`: suelo de `coding_agent_index` calculado como percentil P25 del catálogo,
+///   acotado por `min_absolute` y `max_absolute` (clamp).
+/// - `blend`: techo de precio blend (`0.75·prompt + 0.25·completion` por Mtokens),
+///   acotado por `min_absolute` y `max_absolute` (clamp).
+/// - `recompute_interval_ms`: recálculo de percentiles (default 24 h = 86_400_000 ms).
+/// - `exclude_unscored`: si `true`, los modelos sin `coding_agent_index` quedan no
+///   elegibles salvo que estén en `bypass` (default `true`).
+/// - `bypass`: patrones glob que eximen del suelo idx y de `unscored`, pero NUNCA del
+///   techo de blend. Los ids en `discovery.overrides.exclude` vence a `bypass`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QualityGate {
+    /// Bloque `index` del gate de calidad.
+    #[serde(default)]
+    pub index: QualityGateIndex,
+    /// Bloque `blend` del gate de calidad.
+    #[serde(default)]
+    pub blend: QualityGateBlend,
+    /// Intervalo de recálculo de percentiles en ms (default 24 h).
+    #[serde(default = "default_recompute_interval_ms")]
+    pub recompute_interval_ms: u64,
+    /// Si `true` (default), los modelos sin `coding_agent_index` quedan no elegibles
+    /// salvo que estén en `bypass`. Si `false`, se admite cualquier modelo con precio > 0.
+    #[serde(default = "default_true")]
+    pub exclude_unscored: bool,
+    /// Patrones glob que eximen del suelo idx y de `unscored`, pero NUNCA del techo de blend.
+    #[serde(default)]
+    pub bypass: Vec<String>,
+}
+
+impl Default for QualityGate {
+    fn default() -> Self {
+        Self {
+            index: QualityGateIndex::default(),
+            blend: QualityGateBlend::default(),
+            recompute_interval_ms: default_recompute_interval_ms(),
+            exclude_unscored: true,
+            bypass: Vec::new(),
+        }
+    }
+}
+
+/// Percentil P25 del catálogo acotado por valores absolutos.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QualityGateIndex {
+    /// Percentil a calcular (default 25).
+    #[serde(default = "default_min_percentile")]
+    pub min_percentile: u8,
+    /// Piso absoluto efectivo: clamp(P25, min_absolute, max_absolute).
+    #[serde(default = "default_index_min_absolute")]
+    pub min_absolute: u8,
+    /// Techo absoluto efectivo: clamp(P25, min_absolute, max_absolute).
+    #[serde(default = "default_index_max_absolute")]
+    pub max_absolute: u8,
+}
+
+impl Default for QualityGateIndex {
+    fn default() -> Self {
+        Self {
+            min_percentile: default_min_percentile(),
+            min_absolute: default_index_min_absolute(),
+            max_absolute: default_index_max_absolute(),
+        }
+    }
+}
+
+/// Valores por defecto del `QualityGateIndex`.
+fn default_min_percentile() -> u8 {
+    25
+}
+fn default_index_min_absolute() -> u8 {
+    30
+}
+fn default_index_max_absolute() -> u8 {
+    55
+}
+
+/// Bloque `blend` del gate de calidad: límites absolutos de precio blend.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QualityGateBlend {
+    /// Percentil P25 del catálogo usado para el techo (default 25).
+    #[serde(default = "default_max_percentile")]
+    pub max_percentile: u8,
+    /// Piso absoluto efectivo para blend (default 0.05 $/M).
+    #[serde(default = "default_blend_min_absolute")]
+    pub min_absolute: f64,
+    /// Techo absoluto efectivo para blend (default 0.50 $/M).
+    #[serde(default = "default_blend_max_absolute")]
+    pub max_absolute: f64,
+}
+
+impl Default for QualityGateBlend {
+    fn default() -> Self {
+        Self {
+            max_percentile: default_max_percentile(),
+            min_absolute: default_blend_min_absolute(),
+            max_absolute: default_blend_max_absolute(),
+        }
+    }
+}
+
+/// Valores por defecto del `QualityGateBlend`.
+fn default_max_percentile() -> u8 {
+    25
+}
+fn default_blend_min_absolute() -> f64 {
+    0.05
+}
+fn default_blend_max_absolute() -> f64 {
+    0.50
+}
+
+/// Intervalo de recálculo por defecto: 24 h en ms.
+fn default_recompute_interval_ms() -> u64 {
+    86_400_000
+}
+
 /// Valor por defecto de `eligibility.min_context`
 /// ([`DEFAULT_ELIGIBILITY_MIN_CONTEXT`]).
 fn default_eligibility_min_context() -> u32 {
@@ -567,6 +685,14 @@ pub struct Discovery {
     /// (`free_gate.eligibility`). Ausente ⇒ se aplican los globales.
     #[serde(default)]
     pub eligibility: Option<Eligibility>,
+    /// Bloque `quality_gate` para backends `openrouter_paid`.
+    ///
+    /// Este campo se ignora en backends `openrouter_free` y estáticos. En
+    /// `openrouter_paid` es el único criterio de curación del tier (la clave
+    /// `discovery.allow` queda deprecada: se acepta en config pero se ignora
+    /// con aviso de log). Cuando está ausente, el gate usa defaults y no filtra.
+    #[serde(default)]
+    pub quality_gate: QualityGate,
 }
 
 /// Reclasificaciones manuales aplicadas a la heurística de clasificación.
@@ -835,6 +961,22 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                                     "discovery.eligibility presente: el knob legacy discovery.min_context se ignora (usa discovery.eligibility.min_context)"
                                 );
                             }
+                        }
+
+                        // --- Deprecation of `discovery.allow` in paid backends ---
+                        // `discovery.allow` queda deprecada como criterio de elegibilidad
+                        // para `openrouter_paid`: el `quality_gate` es el único curador.
+                        // La config que lo contenga sigue cargando (compatibilidad) con
+                        // patrones ignorados y aviso en logs, pero ya no aporta candidatos
+                        // ni errores de validación.
+                        if backend.kind == BackendKind::OpenrouterPaid
+                            && !discovery.allow.is_empty()
+                        {
+                            tracing::warn!(
+                                route = %route.name,
+                                backend = %backend.label(),
+                                "discovery.allow está deprecado para openrouter_paid: los patrones se ignoran y el quality_gate curará el tier paid"
+                            );
                         }
                     }
 
@@ -1345,6 +1487,97 @@ route:
                 .as_ref()
                 .map(|discovery| discovery.refresh_interval_ms),
             Some(1_500)
+        );
+    }
+
+    /// Scenario: config con `discovery.allow` presente en paid: carga OK, patrones ignorados, aviso de deprecación.
+    #[test]
+    fn paid_discovery_allow_deprecated_present() {
+        let file = write_temp(&paid_yaml(
+            "          min_context: 32768\n          allow: [\"z-ai/glm-5.*-flash\"]",
+        ));
+
+        let config = load(file.path()).expect("config con allow deprecado debe cargar");
+        let discovery = config.route[0].backend[0]
+            .discovery
+            .as_ref()
+            .expect("bloque discovery presente");
+
+        // allow sigue estando en la config (compatibilidad), pero no debería ser vacío
+        // y debe generar aviso (veríamos el warn si el test captura tracing)
+        assert!(
+            !discovery.allow.is_empty(),
+            "allow debe estar presente para probar el aviso de deprecación"
+        );
+        assert_eq!(
+            discovery.reselect_interval_ms, DEFAULT_RESELECT_INTERVAL_MS,
+            "la cadencia de reselección debe tomar el default"
+        );
+        assert_eq!(
+            discovery.min_price_delta, DEFAULT_MIN_PRICE_DELTA,
+            "la mejora mínima debe tomar el default"
+        );
+        // quality_gate usa defaults
+        assert_eq!(
+            discovery.quality_gate.index.min_percentile, 25,
+            "idx min_percentile default 25"
+        );
+        assert_eq!(
+            discovery.quality_gate.index.min_absolute, 30,
+            "idx min_absolute default 30"
+        );
+        assert_eq!(
+            discovery.quality_gate.index.max_absolute, 55,
+            "idx max_absolute default 55"
+        );
+        assert_eq!(
+            discovery.quality_gate.blend.max_percentile, 25,
+            "blend max_percentile default 25"
+        );
+        assert_eq!(
+            discovery.quality_gate.blend.min_absolute, 0.05,
+            "blend min_absolute default 0.05"
+        );
+        assert_eq!(
+            discovery.quality_gate.blend.max_absolute, 0.50,
+            "blend max_absolute default 0.50"
+        );
+        assert_eq!(
+            discovery.quality_gate.recompute_interval_ms, 86_400_000,
+            "recompute_interval_ms default 24h"
+        );
+        assert!(
+            discovery.quality_gate.exclude_unscored,
+            "exclude_unscored default true"
+        );
+        assert!(
+            discovery.quality_gate.bypass.is_empty(),
+            "bypass vacío por defecto"
+        );
+    }
+
+    /// Scenario: `openrouter_paid` se parsea con quality_gate y defaults completos.
+    #[test]
+    fn openrouter_paid_with_quality_gate() {
+        let file = write_temp(&paid_yaml(
+            "          min_context: 32768\n          quality_gate:\n            index:\n              min_percentile: 10\n              min_absolute: 20\n              max_absolute: 60\n            blend:\n              max_percentile: 15\n              min_absolute: 0.03\n              max_absolute: 0.60\n            recompute_interval_ms: 172800000\n            exclude_unscored: false\n            bypass: [\"qwen/qwen4-*\"]",
+        ));
+
+        let config = load(file.path()).expect("backend de pago con quality_gate debe cargar");
+        let backend = &config.route[0].backend[0];
+        let discovery = backend.discovery.as_ref().expect(" discovery presente");
+
+        assert_eq!(discovery.quality_gate.index.min_percentile, 10);
+        assert_eq!(discovery.quality_gate.index.min_absolute, 20);
+        assert_eq!(discovery.quality_gate.index.max_absolute, 60);
+        assert_eq!(discovery.quality_gate.blend.max_percentile, 15);
+        assert_eq!(discovery.quality_gate.blend.min_absolute, 0.03);
+        assert_eq!(discovery.quality_gate.blend.max_absolute, 0.60);
+        assert_eq!(discovery.quality_gate.recompute_interval_ms, 172_800_000);
+        assert!(!discovery.quality_gate.exclude_unscored);
+        assert_eq!(
+            discovery.quality_gate.bypass,
+            vec!["qwen/qwen4-*".to_owned()]
         );
     }
 

@@ -767,9 +767,10 @@ fn mixed_catalog() -> Value {
     ]})
 }
 
-/// Scenario 6.3: con la cuota agotada simulada, la ruta `code` responde desde el
-/// backend de pago sin ningún intento free y con el modelo más barato de la
-/// lista curada; el contador de saltos del tier free incrementa.
+/// Scenario 6.3 (actualizado a quality_gate): con la cuota agotada simulada,
+/// la ruta `code` responde desde el backend de pago sin ningún intento free.
+/// Sin puntuaciones en catálogo el gate queda inactivo y se selecciona el
+/// candidato estructuralmente elegible más barato por blend.
 #[tokio::test]
 async fn exhausted_quota_serves_cheapest_curated_paid_model() {
     let (base, mock) = spawn_openrouter(mixed_catalog()).await;
@@ -794,14 +795,6 @@ route:
         discovery:
           refresh_interval_ms: 300000
           min_context: 32768
-          allow:
-            - "deepseek/deepseek-v4.1-flash*"
-            - "z-ai/glm-5.*-flash"
-            - "qwen/qwen3.7-flash"
-            - "tencent/hy4-flash"
-            - "inclusionai/ling-3.1-flash"
-            - "nvidia/nemotron-3.5-lightning"
-            - "minimax/minimax-m3.*-flash"
       - base_url: "{base}"
         model: "static/final-resort"
         api_key_env: "{key_env}"
@@ -814,8 +807,8 @@ route:
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let backend = backend_header(&response);
     assert!(
-        backend.contains("z-ai/glm-5.3-flash"),
-        "debe servirse el modelo curado más barato, got: {backend}"
+        backend.contains("cheap/not-allowed"),
+        "sin puntuaciones el gate queda inactivo: se sirve el más barato por blend, got: {backend}"
     );
     assert!(
         !backend.contains("static/final-resort"),
@@ -825,11 +818,6 @@ route:
         mock.count("dyn/aa:free"),
         0,
         "con el gate abierto no debe emitirse ningún intento free"
-    );
-    assert_eq!(
-        mock.count("cheap/not-allowed"),
-        0,
-        "un modelo fuera de la lista curada nunca se propone"
     );
 
     let text = metrics(&gateway.url).await;

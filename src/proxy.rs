@@ -2684,6 +2684,7 @@ mod tests {
                 completion: Some(json!("0")),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
@@ -3258,6 +3259,7 @@ route:
                 completion: Some(json!(price)),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
@@ -3332,10 +3334,10 @@ route:
         );
     }
 
-    /// Scenario 5.7: sin `allow` el backend de pago no aporta candidatos y la
-    /// ruta continúa con el siguiente backend declarado.
+    /// Sin `allow` (deprecado) y sin puntuaciones, el gate queda inactivo y el paid
+    /// admite candidatos estructuralmente elegibles (sigue antes que el static).
     #[tokio::test]
-    async fn expand_backends_paid_without_allow_ships_only_the_next_backend() {
+    async fn expand_backends_paid_without_allow_gate_inactive_admits_candidate() {
         let _guard = crate::metrics::BlacklistGaugeGuard::lock();
         let yaml = r#"
 route:
@@ -3364,14 +3366,11 @@ route:
 
         assert_eq!(
             candidates.len(),
-            1,
-            "sin lista curada el backend de pago aporta cero candidatos"
+            2,
+            "sin puntuaciones el gate queda inactivo: el paid elegible se admite antes del static"
         );
-        assert_eq!(candidates[0].model, "local/final");
-        assert_eq!(
-            candidates[0].slot, 1,
-            "la ruta sigue con el siguiente backend"
-        );
+        assert_eq!(candidates[0].model, "acme/flash-a");
+        assert_eq!(candidates[1].model, "local/final");
     }
 
     /// Scenario «precio desconocido excluye» (change `add-dynamic-free-gate`)
@@ -4434,6 +4433,7 @@ route:
                 completion: Some(json!(completion)),
             }),
             supported_parameters: Some(vec!["tools".to_owned(), "tool_choice".to_owned()]),
+            ..Default::default()
         }
     }
 
