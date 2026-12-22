@@ -1198,6 +1198,10 @@ struct DynamicBackend {
     overrides: Option<ClassifyOverrides>,
     /// Gate de calidad para backends `openrouter_paid`.
     quality_gate: crate::config::QualityGate,
+    /// Gate de calidad lite para backends `openrouter_free` (change
+    /// `add-free-gate-lite`): suelo estático de `coding_agent_index` +
+    /// ordenación por idx descendente.
+    free_quality_gate: crate::config::FreeQualityGate,
     /// Tier dinámico del backend.
     tier: Tier,
     /// `true` si respeta el gate global de cuota diaria.
@@ -1514,6 +1518,9 @@ impl Registry {
                         )),
                     quality_gate: discovery
                         .map(|d| d.quality_gate.clone())
+                        .unwrap_or_default(),
+                    free_quality_gate: discovery
+                        .map(|d| d.free_quality_gate.clone())
                         .unwrap_or_default(),
                     overrides: discovery.and_then(|discovery| discovery.overrides.clone()),
                     tier,
@@ -1869,6 +1876,28 @@ impl Registry {
         // reciente y latencia— por delante de la selección pegajosa, que solo
         // estabiliza la cabeza.
         candidates = order_models_by_preference(candidates, &eligible, &self.blacklist);
+
+        // Gate de calidad lite (change `add-free-gate-lite`): suelo de
+        // `coding_agent_index` + ordenación por idx descendente sobre los
+        // candidatos ya ordenados por preferencia. Si el catálogo no trae
+        // ningún índice el gate degrada al comportamiento free previo.
+        let scored: Vec<ModelEntry> = candidates
+            .iter()
+            .filter_map(|id| eligible.iter().find(|m| m.id == *id).cloned())
+            .collect();
+        let outcome = crate::free_gate::apply_free_quality_gate(&scored, &entry.free_quality_gate);
+        for (_, reason) in &outcome.excluded {
+            self.metrics.record_candidate_exclusion(reason, 1);
+        }
+        if outcome.relaxed {
+            self.metrics
+                .record_candidate_exclusion(crate::free_gate::reasons::QUALITY_GATE_RELAXED, 1);
+        }
+        // Defensa: el gate nunca debe dejar el pool vacío (429/502); la
+        // escalera interna ya lo garantiza, esto es una doble barrera.
+        if !outcome.kept.is_empty() {
+            candidates = outcome.kept.iter().map(|m| m.id.clone()).collect();
+        }
 
         if entry.rotation {
             let offset = entry.rotation_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
@@ -3096,6 +3125,56 @@ route:
             registry.expand(0, 0, None).await.len(),
             1,
             "al expirar el gate el free vuelve a proponerse"
+        );
+    }
+
+    /// Entrada free con `coding_agent_index` (gate de calidad lite).
+    fn free_entry_with_idx(id: &str, idx: u8) -> ModelEntry {
+        ModelEntry {
+            benchmarks: Some(Benchmarks {
+                artificial_analysis: Some(ArtificialAnalysis {
+                    coding_agent_index: Some(idx),
+                }),
+            }),
+            ..free_entry(id, &["tools", "tool_choice"], 200_000)
+        }
+    }
+
+    /// T8: el gate de calidad lite se aplica en la expansión free
+    /// (change `add-free-gate-lite`): suelo de `coding_agent_index` +
+    /// ordenación por idx descendente.
+    #[tokio::test]
+    async fn t8_expand_free_applies_quality_gate_lite() {
+        let _guard = blacklist_gauge_guard();
+        let base = "http://lite-gate.test/v1";
+        let yaml = format!(
+            r#"
+route:
+  - name: lite-gate
+    backend:
+      - kind: openrouter_free
+        profile: code
+        base_url: "{base}"
+        api_key_env: "OPENROUTER_API_KEY"
+        discovery:
+          refresh_interval_ms: 300000
+          free_quality_gate:
+            min_index: 40
+"#
+        );
+        let config: GatewayConfig = serde_saphyr::from_str(&yaml).expect("config de test válida");
+        let registry = Registry::new(&config, reqwest::Client::new(), metrics());
+        registry.catalog(base).expect("caché registrada").seed(vec![
+            free_entry_with_idx("dyn/hi:free", 70),
+            free_entry_with_idx("dyn/lo:free", 25),
+            free_entry("dyn/none:free", &["tools", "tool_choice"], 200_000),
+        ]);
+
+        let got = registry.expand(0, 0, None).await;
+        assert_eq!(
+            got,
+            vec!["dyn/hi:free".to_string(), "dyn/none:free".to_string()],
+            "el suelo 40 excluye dyn/lo:free y ordena por idx descendente"
         );
     }
 

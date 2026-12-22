@@ -65,6 +65,15 @@ route:
           #   min_context: 1000000
           #   exclude_unstable: true    # excluye ids *-alpha/-beta/-preview/…
           # rotation: true   # opt-in: round-robin; por defecto, selección pegajosa
+          # Gate de calidad lite del tier free (issue #111): suelo estático de
+          # `coding_agent_index` + ordenación por idx descendente en la ruta
+          # openrouter_free. Catálogo sin índices ⇒ gate inactivo. Ver
+          # docs/free-gate-lite.md.
+          # free_quality_gate:
+          #   min_index: 30            # suelo duro, rango válido 0..=100 (default 30)
+          #   exclude_unscored: false  # modelos sin idx se conservan (default)
+          #   bypass:                  # globs eximidos SOLO del suelo de idx
+          #     - "z-ai/*"
       # Respaldo de PAGO dinámico: curado por quality_gate data-driven.
       # allow deprecada (#108): si aún existe se ignora con aviso; el quality_gate curadorea el tier paid.
       - kind: openrouter_paid
