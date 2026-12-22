@@ -286,6 +286,78 @@ pub struct PaidGateOutcome {
     pub ladder_step: u8,
 }
 
+/// Umbrales efectivos del gate de calidad, calculados a partir del P25 del
+/// catálogo (población regular puntuada) y acotados por los absolutos de config.
+///
+/// Se cachean en el caller (p. ej. `Registry`) con `std::time::Instant` para
+/// respetar `quality_gate.recompute_interval_ms`: los umbrales se mantienen
+/// estables entre recálculos aunque el catálogo cambie (spec: "entre recalculos
+/// los umbrales son estables").
+/// `gate_active` es `false` cuando no hay ningún candidato regular puntado en la
+/// población (degradación: gate inactivo).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateThresholds {
+    /// `true` si existe al menos un índice puntuado en la población regular.
+    pub gate_active: bool,
+    /// Suelo efectivo de índice = clamp(P25(idx), min_absolute, max_absolute).
+    pub index_floor: u8,
+    /// Techo efectivo de blend = clamp(P25(blend efectivo), min_absolute, max_absolute).
+    pub blend_ceiling: f64,
+}
+
+/// Calcula los umbrales efectivos del gate a partir del catálogo y el contexto.
+///
+/// Población: candidatos estructuralmente elegibles que son REGULARES (excluye
+/// `:free`/`:batch`/`:tee`/`~`) y tienen `coding_agent_index`. La misma
+/// población se usa para índice y blend (spec). Pura: sin efectos secundarios,
+/// sin reloj; el caller decide cuándo reutilizar el resultado (caché + TTL).
+pub fn compute_gate_thresholds(models: &[ModelEntry], context: PaidContext<'_>) -> GateThresholds {
+    let quality_gate = context.quality_gate;
+    let overrides = context.overrides;
+    let cost_markup = context.cost_markup;
+    let min_context = context.min_context;
+
+    let mut regular_indices: Vec<u8> = Vec::new();
+    let mut regular_blends: Vec<f64> = Vec::new();
+    for model in models {
+        if !is_paid_structurally_eligible(model, min_context, overrides) {
+            continue;
+        }
+        if is_regular_for_p25(&model.id)
+            && let Some(idx) = model.coding_agent_index()
+        {
+            regular_indices.push(idx);
+            let raw = model.pricing.as_ref().map_or(0.0, blend_price);
+            regular_blends.push(raw * (1.0 + cost_markup));
+        }
+    }
+    regular_indices.sort_unstable();
+    regular_blends.sort_by(f64::total_cmp);
+    let gate_active = !regular_indices.is_empty();
+    if !gate_active {
+        return GateThresholds {
+            gate_active: false,
+            index_floor: quality_gate.index.min_absolute,
+            blend_ceiling: quality_gate.blend.max_absolute,
+        };
+    }
+    let p25_idx = percentile25(&regular_indices);
+    let index_floor = p25_idx.clamp(
+        quality_gate.index.min_absolute,
+        quality_gate.index.max_absolute,
+    );
+    let p25_blend = percentile25_f64(&regular_blends);
+    let blend_ceiling = p25_blend.clamp(
+        quality_gate.blend.min_absolute,
+        quality_gate.blend.max_absolute,
+    );
+    GateThresholds {
+        gate_active,
+        index_floor,
+        blend_ceiling,
+    }
+}
+
 /// Clasifica `models` como candidatos de pago según el `context`.
 ///
 /// Elegibilidad base (todos los candidatos): precio>0, tools+tool_choice, `min_context`,
@@ -310,12 +382,22 @@ pub struct PaidGateOutcome {
 ///
 /// Orden final: blend asc, desempate ctx desc, id asc.
 pub fn classify_paid(models: &[ModelEntry], context: PaidContext<'_>) -> Vec<String> {
-    classify_paid_detailed(models, context).ordered
+    classify_paid_detailed(models, context, None).ordered
 }
 
 /// Versión detallada de [`classify_paid`] que expone las decisiones por modelo
 /// para métricas de exclusión (`reason`) y observabilidad del gate.
-pub fn classify_paid_detailed(models: &[ModelEntry], context: PaidContext<'_>) -> PaidGateOutcome {
+///
+/// `thresholds`: umbrales precomputados (`index_floor`, `blend_ceiling`) y
+/// `gate_active`. Si es `None`, se computan a partir del catálogo actual
+/// (comportamiento original, puro). Si es `Some`, se reutilizan TAL CUAL —
+/// incluso cuando `gate_active` es `false` — para que el caller pueda cachearlos
+/// y mantenerlos estables entre recálculos (`recompute_interval_ms`, spec).
+pub fn classify_paid_detailed(
+    models: &[ModelEntry],
+    context: PaidContext<'_>,
+    thresholds: Option<GateThresholds>,
+) -> PaidGateOutcome {
     let quality_gate = context.quality_gate;
     let overrides = context.overrides;
     let cost_markup = context.cost_markup;
@@ -348,26 +430,11 @@ pub fn classify_paid_detailed(models: &[ModelEntry], context: PaidContext<'_>) -
         };
     }
 
-    // P25 over scored REGULAR candidates (exclude :free/:batch/:tee/~).
-    // Same population for index and blend (spec): scored regular candidates.
-    let mut regular_indices: Vec<u8> = Vec::new();
-    let mut regular_blends: Vec<f64> = Vec::new();
-    for m in &base {
-        if is_regular_for_p25(&m.id)
-            && let Some(idx) = m.coding_agent_index()
-        {
-            regular_indices.push(idx);
-            let raw = m.pricing.as_ref().map_or(0.0, blend_price);
-            regular_blends.push(raw * (1.0 + cost_markup));
-        }
-    }
-    regular_indices.sort_unstable();
-    regular_blends.sort_by(f64::total_cmp);
-    let gate_active = !regular_indices.is_empty();
-
-    // If gate inactive (no scores at all), return all structurally eligible ordered by blend.
-    // No idx/blend filtering and no ladder/relaxation metrics.
-    if !gate_active {
+    // Resolve thresholds: precomputed (stable cache) or computed from current catalog.
+    let th = thresholds.unwrap_or_else(|| compute_gate_thresholds(models, context));
+    if !th.gate_active {
+        // Gate inactivo (sin puntuaciones en la población): no filtra por idx/blend
+        // ni aplica escalera/relajación. Devuelve todos los estructuralmente elegibles.
         return PaidGateOutcome {
             ordered: sort_by_blend(base, cost_markup),
             decisions,
@@ -375,17 +442,8 @@ pub fn classify_paid_detailed(models: &[ModelEntry], context: PaidContext<'_>) -
             ladder_step: 0,
         };
     }
-
-    let p25_idx = percentile25(&regular_indices);
-    let index_floor = p25_idx.clamp(
-        quality_gate.index.min_absolute,
-        quality_gate.index.max_absolute,
-    );
-    let p25_blend = percentile25_f64(&regular_blends);
-    let blend_ceiling = p25_blend.clamp(
-        quality_gate.blend.min_absolute,
-        quality_gate.blend.max_absolute,
-    );
+    let index_floor = th.index_floor;
+    let blend_ceiling = th.blend_ceiling;
 
     // Apply gate with anti-desert ladder.
     let (admitted, ladder_step) = apply_gate_with_ladder_detailed(
@@ -397,25 +455,31 @@ pub fn classify_paid_detailed(models: &[ModelEntry], context: PaidContext<'_>) -
     );
 
     // Record decisions for structurally-eligible models based on the final applied step.
-    let (final_floor, final_ceiling, admit_unscored) =
-        ladder_params(quality_gate, index_floor, blend_ceiling, ladder_step);
-    for model in &base {
-        let reason = gate_reason_for_model(
-            model,
-            quality_gate,
-            cost_markup,
-            final_floor,
-            final_ceiling,
-            admit_unscored,
-            ladder_step,
-        );
-        // Solo registramos motivos señalados (exclusiones, bypass, relajación).
-        // Los elegibles "normales" no generan ruido de cardinalidad.
-        if reason != PaidGateReason::Eligible {
-            decisions.push(PaidGateDecision {
-                model_id: model.id.clone(),
-                reason,
-            });
+    // StepNone (último recurso): admite TODOS los estructuralmente elegibles, así que
+    // ninguno queda "excluido" por el gate; no se emiten quality_index/blend_cap/unscored
+    // para ellos (solo cuentan exclusiones reales). Los exclude_override ya se registraron
+    // arriba (y no están en `base`).
+    if ladder_step != LadderStep::StepNone {
+        let (final_floor, final_ceiling, admit_unscored) =
+            ladder_params(quality_gate, index_floor, blend_ceiling, ladder_step);
+        for model in &base {
+            let reason = gate_reason_for_model(
+                model,
+                quality_gate,
+                cost_markup,
+                final_floor,
+                final_ceiling,
+                admit_unscored,
+                ladder_step,
+            );
+            // Solo registramos motivos señalados (exclusiones, bypass, relajación).
+            // Los elegibles "normales" no generan ruido de cardinalidad.
+            if reason != PaidGateReason::Eligible {
+                decisions.push(PaidGateDecision {
+                    model_id: model.id.clone(),
+                    reason,
+                });
+            }
         }
     }
 
@@ -479,6 +543,19 @@ enum LadderStep {
 /// A diferencia del `apply_gate_with_ladder` original, esta versión usa los
 /// umbrales `index_floor` y `blend_ceiling` ya computados (clamp sobre P25),
 /// y registra el paso aplicado para que el caller pueda informar `reason`.
+///
+/// Secuencia de relajación (cuando el gate deja el pool vacío pero hay candidatos
+/// estructuralmente elegibles):
+///   0 — **Full gate**: candidatos con idx≥suelo y blend≤techo. Sin relajación.
+///   1 — **Suelo relajado**: idx≥`index.min_absolute` (antes P25-clamp). blend igual.
+///   2 — **Techo relajado**: blend≤`blend.max_absolute` (antes P25-clamp). idx igual.
+///   3 — **Admitir sin-puntuario**: todos los unscored que cumplan blend≤techo.
+///      El más barato se elige primero por el orden final (blend asc). No selecciona
+///      “el más barato” único; admiten a todos los elegibles que pasan el cap.
+///   4 — **StepNone**: último recurso. Devuelve **todos** los candidatos
+///      estructuralmente elegibles. Nunca vacía el pool si base no está vacía.
+///      Estos modelos NO generan razones de exclusión en métricas (son admisibles,
+///      no fueron excluidos por el gate). Sólo `exclude_override` se registra aparte.
 fn apply_gate_with_ladder_detailed<'a>(
     base: &[&'a ModelEntry],
     quality_gate: &crate::config::QualityGate,
@@ -1681,6 +1758,7 @@ mod tests {
         let outcome = crate::classify::classify_paid_detailed(
             &models,
             PaidContext::new(None, &gate_cfg(), None),
+            None,
         );
         assert!(
             !outcome.ordered.contains(&"p/mid".to_owned()),
@@ -1715,8 +1793,11 @@ mod tests {
         ];
         let mut cfg = gate_cfg();
         cfg.bypass = vec!["special/*".to_owned()];
-        let outcome =
-            crate::classify::classify_paid_detailed(&models, PaidContext::new(None, &cfg, None));
+        let outcome = crate::classify::classify_paid_detailed(
+            &models,
+            PaidContext::new(None, &cfg, None),
+            None,
+        );
         assert!(
             !outcome
                 .ordered
@@ -1761,6 +1842,7 @@ mod tests {
         let outcome = crate::classify::classify_paid_detailed(
             &models,
             PaidContext::new(None, &gate_cfg(), None),
+            None,
         );
         assert!(
             outcome.ordered.contains(&"p/mid".to_owned()),
@@ -1797,6 +1879,7 @@ mod tests {
         let outcome = crate::classify::classify_paid_detailed(
             &[scored, unscored_ok, unscored_expensive, bypass_low_idx],
             PaidContext::new(None, &cfg, None),
+            None,
         );
 
         assert!(
@@ -1828,8 +1911,11 @@ mod tests {
         ];
         let mut cfg = gate_cfg();
         cfg.bypass = vec!["special/*".to_owned()];
-        let outcome =
-            crate::classify::classify_paid_detailed(&models, PaidContext::new(None, &cfg, None));
+        let outcome = crate::classify::classify_paid_detailed(
+            &models,
+            PaidContext::new(None, &cfg, None),
+            None,
+        );
         assert!(outcome.ordered.contains(&"special/bypass-ok".to_owned()));
         let d = outcome
             .decisions
@@ -1839,5 +1925,112 @@ mod tests {
             d.map(|d| d.reason),
             Some(crate::classify::PaidGateReason::QualityGateBypass)
         );
+    }
+
+    /// Fix 1 (spec): umbrales estables cuando se pasan precomputados, aunque el catálogo cambie.
+    /// Simula "entre recalculos los umbrales son estables": se computan sobre A, se reutilizan
+    /// sobre B (que daría umbrales distintos) y el resultado refleja A, no B.
+    #[test]
+    fn paid_gate_thresholds_stable_when_precomputed_even_if_catalog_changes() {
+        // Catálogo A: P25 blend 0.10, P25 idx 50.
+        let catalog_a = vec![
+            paid_scored("p/a1", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/a2", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/a3", "0.10", "0.10", 100_000, 50),
+            paid_scored("p/a4", "0.10", "0.10", 100_000, 50),
+        ];
+        let cfg = gate_cfg();
+        let ctx = PaidContext::new(None, &cfg, None);
+        let th = crate::classify::compute_gate_thresholds(&catalog_a, ctx);
+        assert!(th.gate_active);
+        assert!(
+            (th.blend_ceiling - 0.10).abs() < 1e-9,
+            "ceiling de A debe ser 0.10"
+        );
+        assert_eq!(th.index_floor, 50);
+
+        // Catálogo B: si se recalculara, P25 blend sería 0.20 (clamp 0.20) y mid(0.20) entraría.
+        // Con umbrales cacheados de A (ceiling 0.10) mid(0.20) queda fuera en step 0, pero
+        // "cheap"(0.05) sí pasa step 0 => la escalera NO se relaja y mid sigue excluido.
+        let catalog_b = vec![
+            paid_scored("p/cheap", "0.05", "0.05", 100_000, 50),
+            paid_scored("p/mid", "0.20", "0.20", 100_000, 50),
+            paid_scored("p/b1", "0.20", "0.20", 100_000, 50),
+            paid_scored("p/b2", "0.20", "0.20", 100_000, 50),
+            paid_scored("p/b3", "0.20", "0.20", 100_000, 50),
+        ];
+        let outcome_cached = crate::classify::classify_paid_detailed(&catalog_b, ctx, Some(th));
+        assert!(
+            outcome_cached.ordered.contains(&"p/cheap".to_owned()),
+            "cheap debe pasar con umbrales cacheados: {:?}",
+            outcome_cached.ordered
+        );
+        assert!(
+            !outcome_cached.ordered.contains(&"p/mid".to_owned()),
+            "con umbrales cacheados de A (ceiling 0.10) mid(0.20) debe quedar fuera: {:?}",
+            outcome_cached.ordered
+        );
+        assert_eq!(
+            outcome_cached.ladder_step, 0,
+            "no debe relajarse la escalera"
+        );
+
+        // Sin cache (recalculo sobre B) el ceiling sube a 0.20 y mid entra.
+        let outcome_fresh = crate::classify::classify_paid_detailed(&catalog_b, ctx, None);
+        assert!(
+            outcome_fresh.ordered.contains(&"p/mid".to_owned()),
+            "sin cache, recalculo sobre B da ceiling 0.20 y mid(0.20) debe entrar: {:?}",
+            outcome_fresh.ordered
+        );
+    }
+
+    /// Fix 1 (spec): un gate inactivo cacheado se respeta (no se recalcula) mientras no expire.
+    #[test]
+    fn paid_gate_inactive_thresholds_stable_when_precomputed() {
+        let cfg = gate_cfg();
+        let ctx = PaidContext::new(None, &cfg, None);
+        // Catálogo sin puntuaciones => gate inactivo.
+        let catalog_no_scores = vec![
+            paid_model("p/a", "0.10", "0.10", 100_000),
+            paid_model("p/b", "0.20", "0.20", 100_000),
+        ];
+        let th = crate::classify::compute_gate_thresholds(&catalog_no_scores, ctx);
+        assert!(!th.gate_active);
+
+        // Catálogo nuevo que SÍ tendría puntuaciones (recalculo lo activaría).
+        let catalog_scored = vec![
+            paid_scored("p/a", "0.10", "0.10", 100_000, 10), // idx bajo
+            paid_scored("p/b", "0.20", "0.20", 100_000, 10),
+        ];
+        // Con threshold inactivo cacheado: gate sigue inactivo, no filtra ni relaja.
+        let outcome = crate::classify::classify_paid_detailed(&catalog_scored, ctx, Some(th));
+        assert!(
+            outcome.gate_inactive,
+            "debe respetar el gate inactivo cacheado"
+        );
+        assert_eq!(
+            outcome.ladder_step, 0,
+            "sin escalera cuando gate inactivo cacheado"
+        );
+        assert_eq!(
+            outcome.ordered.len(),
+            2,
+            "no debe filtrar con gate inactivo cacheado"
+        );
+
+        // Sin cache: recalcula, detecta puntuaciones y activa el gate (ya no inactivo).
+        // La escalera termina en StepNone (idx 10 < min_absolute incluso relajado y son scored),
+        // pero el gate SÍ se consideró activo y se aplicó la escalera.
+        let outcome_fresh = crate::classify::classify_paid_detailed(&catalog_scored, ctx, None);
+        assert!(
+            !outcome_fresh.gate_inactive,
+            "recalculo debe activar el gate"
+        );
+        assert_eq!(
+            outcome_fresh.ladder_step, 4,
+            "con idx bajo incluso tras relajar, cae a StepNone"
+        );
+        // StepNone admite todos los estructurales: pool no vacío.
+        assert_eq!(outcome_fresh.ordered.len(), 2);
     }
 }

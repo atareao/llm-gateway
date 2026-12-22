@@ -27,8 +27,8 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::classify::{
-    COMPLETION_WEIGHT, ClassifyContext, PROMPT_WEIGHT, PaidContext, classify,
-    effective_blend_price, matches_allow,
+    COMPLETION_WEIGHT, ClassifyContext, GateThresholds, PROMPT_WEIGHT, PaidContext, classify,
+    compute_gate_thresholds, effective_blend_price, matches_allow,
 };
 use crate::config::{ClassifyOverrides, DEFAULT_REFRESH_INTERVAL_MS, GatewayConfig, Profile};
 use crate::metrics::Metrics;
@@ -1251,6 +1251,21 @@ struct PaidSelection {
     chosen_at: Instant,
 }
 
+/// Umbrales del gate paid cacheados por backend `(route, backend)`.
+///
+/// El spec exige recalcular P25 (idx/blend → floor/ceiling) cada
+/// `recompute_interval_ms` y mantenerlos ESTABLES entre recálculos. El cache
+/// vive en `Registry` (caller de `classify_paid_detailed`) para conservar la
+/// pureza de `classify`: se computa con `compute_gate_thresholds` y se
+/// reutiliza mientras no expire el TTL; al expirar se recomputa del catálogo
+/// vigente. Clave por backend (no por catálogo) porque el intervalo y los
+/// clamps son configuración del backend.
+#[derive(Debug, Clone, Copy)]
+struct CachedGateThresholds {
+    thresholds: GateThresholds,
+    computed_at: Instant,
+}
+
 /// Resuelve los criterios de elegibilidad efectivos de un backend dinámico
 /// (change `add-dynamic-free-gate`): override completo del backend
 /// (`discovery.eligibility`) > knob legacy `discovery.min_context` (solo el
@@ -1400,6 +1415,9 @@ pub struct Registry {
     paid_selections: RwLock<HashMap<(usize, usize), PaidSelection>>,
     /// Selección pegajosa por `(route, backend)` de los backends `openrouter_free`.
     free_selections: RwLock<HashMap<(usize, usize), String>>,
+    /// Umbrales del gate de calidad paid cacheados por backend. Se recalculan
+    /// como máximo cada `quality_gate.recompute_interval_ms` (spec).
+    paid_gate_thresholds: Mutex<HashMap<(usize, usize), CachedGateThresholds>>,
     /// Patrones de `allow` ya avisados como huérfanos, por `(base_url, patrón)`.
     ///
     /// Evita emitir el mismo aviso en cada expansión (hot path): un patrón solo
@@ -1537,6 +1555,7 @@ impl Registry {
             quota_targets,
             paid_selections: RwLock::new(HashMap::new()),
             free_selections: RwLock::new(HashMap::new()),
+            paid_gate_thresholds: Mutex::new(HashMap::new()),
             warned_allow_patterns: Mutex::new(HashSet::new()),
         }
     }
@@ -1876,6 +1895,51 @@ impl Registry {
         candidates
     }
 
+    /// Devuelve los umbrales del gate de calidad para el backend paid, usando
+    /// cache con TTL `recompute_interval`. Los umbrales (P25 idx/blend clamp)
+    /// se mantienen ESTABLES entre recálculos aunque el catálogo cambie, y se
+    /// recalculan cuando expira el intervalo (spec: `recompute_interval_ms`).
+    ///
+    /// `now` se inyecta para tests deterministas (sin dormir 24 h).
+    fn gate_thresholds_at(
+        &self,
+        route: usize,
+        backend: usize,
+        catalog: &[ModelEntry],
+        context: PaidContext<'_>,
+        recompute_interval: Duration,
+        now: Instant,
+    ) -> GateThresholds {
+        // Lectura rápida: si hay cache fresco, reutilizar.
+        if let Some(cached) = self
+            .paid_gate_thresholds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(route, backend))
+            .copied()
+        {
+            if now.saturating_duration_since(cached.computed_at) < recompute_interval {
+                return cached.thresholds;
+            }
+        } else {
+            // no cache entry → recompute
+        }
+        // Recalcular fuera de ninguna semántica especial (cómputo puro, barato).
+        let thresholds = compute_gate_thresholds(catalog, context);
+        let mut map = self
+            .paid_gate_thresholds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(
+            (route, backend),
+            CachedGateThresholds {
+                thresholds,
+                computed_at: now,
+            },
+        );
+        thresholds
+    }
+
     /// Expansión del tier de pago: lista curada, orden por precio y selección
     /// pegajosa con histéresis, sin rotación.
     ///
@@ -1916,7 +1980,12 @@ impl Registry {
             entry.overrides.as_ref(),
             entry.cost_markup,
         );
-        let gate_outcome = crate::classify::classify_paid_detailed(catalog, context);
+        let now = Instant::now();
+        let recompute_interval = Duration::from_millis(entry.quality_gate.recompute_interval_ms);
+        let thresholds =
+            self.gate_thresholds_at(route, backend, catalog, context, recompute_interval, now);
+        let gate_outcome =
+            crate::classify::classify_paid_detailed(catalog, context, Some(thresholds));
         // Métricas de exclusión del gate de calidad paid (reason labels del contrato).
         // Se materializan aquí (punto de expansión) porque aquí se tiene el catálogo
         // completo, el contexto del backend y acceso a Metrics; classify_paid_detailed

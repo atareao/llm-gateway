@@ -86,9 +86,9 @@ Si tras aplicar el gate el pool queda vacío (pero hay candidatos estructuralmen
 
 1. **Paso 1**: suelo de índice → `index.min_absolute` (techo de blend se mantiene).
 2. **Paso 2**: techo de blend → `blend.max_absolute` (suelo ya en mínimo).
-3. **Paso 3**: admitir modelos sin puntuar (`unscored`) más baratos, respetando siempre el techo de blend.
+3. **Paso 3**: admitir modelos sin puntuar (`unscored`) que pasen el techo de blend. Interpretación: se admiten **todos** los unscored que cumplen el cap (no se selecciona uno solo); el orden final (blend ascendente) garantiza que el más barato de ellos se elija primero.
 
-Cada relajación registra `reason="quality_gate_relaxed"`. Si aun así no hay candidatos (caso extremo), se devuelve el pool base estructural como último recurso. El gate **nunca** vacía la ruta ni provoca 429/502 por sí mismo.
+Cada relajación registra `reason="quality_gate_relaxed"`. Si aun así no hay candidatos (caso extremo, **StepNone**), se devuelve el pool base estructural completo como último recurso (todos los estructuralmente elegibles; nunca se vacía el pool). En StepNone no se cuentan como exclusiones los modelos admitidos por este resorte — solo las exclusiones reales (`exclude_override`, y las razones de gate de los pasos que sí excluyeron). El gate **nunca** vacía la ruta ni provoca 429/502 por sí mismo.
 
 ### Degradación (catálogo sin puntuaciones)
 

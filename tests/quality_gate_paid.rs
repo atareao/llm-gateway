@@ -77,7 +77,7 @@ fn catalog_mix_scored_unscored_idx_floor_exclusion() {
 
     let gate_cfg = QualityGate::default();
     let ctx = PaidContext::new(None, &gate_cfg, None);
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(outcome.ordered.contains(&"model/with-idx".to_owned()));
     assert!(!outcome.ordered.contains(&"model/no-idx".to_owned()));
@@ -98,7 +98,7 @@ fn blend_above_ceiling_blend_cap() {
 
     let gate_cfg = QualityGate::default();
     let ctx = PaidContext::new(None, &gate_cfg, None);
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(outcome.ordered.contains(&"model/cheap".to_owned()));
     assert!(!outcome.ordered.contains(&"model/expensive".to_owned()));
@@ -122,7 +122,7 @@ fn bypass_exempts_idx_unscored_but_blend_cap_always() {
         ..QualityGate::default()
     };
     let ctx = PaidContext::new(None, &gate_cfg, None);
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(
         !outcome
@@ -156,7 +156,7 @@ fn bypass_by_glob_family() {
         ..QualityGate::default()
     };
     let ctx = PaidContext::new(None, &gate_cfg, None);
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(
         outcome.ordered.contains(&"qwen/qwen4-35b-a3b".to_owned()),
@@ -182,7 +182,7 @@ fn exclude_victories_bypass_and_ladder() {
         include: vec![],
     });
     let ctx = PaidContext::new(None, &gate_cfg, overrides.as_ref());
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(
         !outcome.ordered.contains(&"model/bypass-exclude".to_owned()),
@@ -209,7 +209,7 @@ fn catalog_no_index_anywhere_gate_inactive() {
 
     let gate_cfg = QualityGate::default();
     let ctx = PaidContext::new(None, &gate_cfg, None);
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(
         outcome.gate_inactive,
@@ -231,7 +231,7 @@ fn ladder_relaxes_when_pool_empty_after_gate() {
 
     let gate_cfg = QualityGate::default();
     let ctx = PaidContext::new(None, &gate_cfg, None);
-    let outcome = classify_paid_detailed(&catalog, ctx);
+    let outcome = classify_paid_detailed(&catalog, ctx, None);
 
     assert!(
         !outcome.ordered.is_empty(),

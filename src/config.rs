@@ -978,6 +978,10 @@ fn validate(config: &GatewayConfig) -> Result<()> {
                                 "discovery.allow está deprecado para openrouter_paid: los patrones se ignoran y el quality_gate curará el tier paid"
                             );
                         }
+                        // Validación semántica del quality_gate para backends openrouter_paid
+                        if backend.kind == BackendKind::OpenrouterPaid {
+                            validate_quality_gate(&discovery.quality_gate, &route.name, backend)?;
+                        }
                     }
 
                     let effective_ttl = backend
@@ -1066,6 +1070,34 @@ fn validate_free_gate(free_gate: &FreeGate) -> Result<()> {
 fn validate_eligibility(eligibility: &Eligibility, origin: &str) -> Result<()> {
     if eligibility.min_context == 0 {
         bail!("{origin}.min_context = 0; debe ser mayor que 0");
+    }
+    Ok(())
+}
+
+/// Valida el `quality_gate` de un backend `openrouter_paid`: los rangos
+/// absolutos de `index` y `blend` deben tener `min <= max`.
+fn validate_quality_gate(
+    quality_gate: &QualityGate,
+    route_name: &str,
+    backend: &Backend,
+) -> Result<()> {
+    if quality_gate.index.min_absolute > quality_gate.index.max_absolute {
+        bail!(
+            "config: la ruta '{}' backend '{}' tiene discovery.quality_gate.index.min_absolute ({}) > max_absolute ({}); min_absolute debe ser menor o igual que max_absolute",
+            route_name,
+            backend.label(),
+            quality_gate.index.min_absolute,
+            quality_gate.index.max_absolute
+        );
+    }
+    if quality_gate.blend.min_absolute > quality_gate.blend.max_absolute {
+        bail!(
+            "config: la ruta '{}' backend '{}' tiene discovery.quality_gate.blend.min_absolute ({}) > max_absolute ({}); min_absolute debe ser menor o igual que max_absolute",
+            route_name,
+            backend.label(),
+            quality_gate.blend.min_absolute,
+            quality_gate.blend.max_absolute
+        );
     }
     Ok(())
 }
@@ -2316,6 +2348,56 @@ route:
         assert!(
             err.to_string().contains("min_context"),
             "el error debe señalar min_context: {err}"
+        );
+    }
+
+    /// Scenario: `discovery.quality_gate.index.min_absolute > index.max_absolute`
+    /// es rechazado en la validación.
+    #[test]
+    fn quality_gate_index_min_above_max_rejected() {
+        let file = write_temp(&paid_yaml(
+            "          quality_gate:\n            index:\n              min_percentile: 25\n              min_absolute: 60\n              max_absolute: 30\n            blend:\n              max_percentile: 25\n              min_absolute: 0.10\n              max_absolute: 0.50\n",
+        ));
+
+        let err = load(file.path())
+            .expect_err("quality_gate index min_absolute > max_absolute debe rechazarse");
+        let message = err.to_string();
+
+        assert!(message.contains("mech-code"), "message: {message}");
+        assert!(
+            message.contains("https://openrouter.ai/api/v1#dynamic"),
+            "el mensaje debe identificar el backend: {message}"
+        );
+        assert!(message.contains("60"), "message: {message}");
+        assert!(message.contains("30"), "message: {message}");
+        assert!(
+            message.contains("debe ser menor o igual que max_absolute"),
+            "message: {message}"
+        );
+    }
+
+    /// Scenario: `discovery.quality_gate.blend.min_absolute > blend.max_absolute`
+    /// es rechazado en la validación.
+    #[test]
+    fn quality_gate_blend_min_above_max_rejected() {
+        let file = write_temp(&paid_yaml(
+            "          quality_gate:\n            index:\n              min_percentile: 25\n              min_absolute: 30\n              max_absolute: 55\n            blend:\n              max_percentile: 25\n              min_absolute: 0.60\n              max_absolute: 0.30\n",
+        ));
+
+        let err = load(file.path())
+            .expect_err("quality_gate blend min_absolute > max_absolute debe rechazarse");
+        let message = err.to_string();
+
+        assert!(message.contains("mech-code"), "message: {message}");
+        assert!(
+            message.contains("https://openrouter.ai/api/v1#dynamic"),
+            "el mensaje debe identificar el backend: {message}"
+        );
+        assert!(message.contains("0.6"), "message: {message}");
+        assert!(message.contains("0.3"), "message: {message}");
+        assert!(
+            message.contains("debe ser menor o igual que max_absolute"),
+            "message: {message}"
         );
     }
 }

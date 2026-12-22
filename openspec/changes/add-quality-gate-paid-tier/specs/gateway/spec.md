@@ -109,6 +109,13 @@ Los ids listados en `discovery.overrides.exclude` del perfil SHALL quedar descal
 - **AND** cada paso registra `reason="quality_gate_relaxed"`
 - **AND** el gateway NUNCA responde 429/502 por el gate
 
+#### Scenario: StepNone - último recurso que admite a todos los estructurales
+- **GIVEN** que la escalera anti-desierto ha agotado todos los pasos (0→1→2→3) y el pool sigue vacío
+- **WHEN** se expande el backend
+- **THEN** se devuelven todos los modelos estructuralmente elegibles (aunque no tengan `coding_agent_index`) con `reason=quality_gate_relaxed`
+- **AND** el pool nunca queda vacío si hay candidatos estructurales (StepNone es el resorte final)
+- **AND** los modelos admitidos vía StepNone NO se cuentan como exclusiones en `llm_gateway_candidate_exclusions_total`; solo los modelos realmente excluidos con su motivo `quality_index`, `blend_cap`, `unscored` o `exclude_override` se registran
+
 #### Scenario: Catálogo sin puntuaciones
 - **GIVEN** que el catálogo OpenRouter no trae `coding_agent_index` para ningún candidato (campo ausente o retirado)
 - **WHEN** se expande el backend
