@@ -1,5 +1,12 @@
 # Backend local del gateway sobre llama-swap (fase 1)
 
+> **⚠️ HISTÓRICO / RETIRADO (2026-12-25, issue #120).** La pila
+> `llama-swap`/`llama-server` (`127.0.0.1:9292`) fue sustituida por **STRATA**
+> (`http://127.0.0.1:8082/v1`, modelo `qwen4-35b-a3b-ud-q4_k_xl`). Las rutas
+> `local-*` que apuntaban a `:9292` se retiraron o se convirtieron a solo-cloud.
+> Documentación vigente: [`docs/strata-local-stack.md`](strata-local-stack.md).
+> Este documento se conserva como registro de la fase 1.
+
 ## Qué es
 
 Las rutas `local-*` del gateway ya no hablan con Ollama (`:11434`) sino con

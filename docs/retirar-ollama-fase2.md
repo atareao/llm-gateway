@@ -2,6 +2,13 @@
 
 **Issue:** atareao/llm-gateway#58 · **Plan:** `plans/PLAN-022.md` · **Estado:** completado el 2026-12-05.
 
+> **Nota de continuidad (2026-12-25, issue #120).** Esta fase dejó `llama-swap`
+> (`127.0.0.1:9292`) como backend de chat local. En la fase siguiente ese endpoint
+> se sustituyó por **STRATA** (`http://127.0.0.1:8082/v1`); las rutas `local-*` que
+> apuntaban a `:9292` se retiraron o se convirtieron a solo-cloud. Ver
+> [`docs/strata-local-stack.md`](strata-local-stack.md). El resto de este documento
+> (retirada de Ollama y migración a `/v1`) sigue siendo válido.
+
 ## Qué es y por qué
 
 Ollama (`:11434`) quedó en la fase 1 como backend de los consumidores de su API
