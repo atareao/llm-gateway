@@ -1,5 +1,12 @@
 # Concurrencia de qwen4 y backpressure local→cloud
 
+> **⚠️ PARCIALMENTE HISTÓRICO (2026-12-25, issue #120).** La pila local ya no es
+> `llama-swap` + `llama-server` (`:9292`) sino **STRATA** (`:8082`), con un modelo
+> residente por instancia: las secciones sobre swaps, TTL, `--parallel`/slots y
+> `concurrencyLimit` de llama-swap describen la fase 1. El patrón de **backpressure
+> + failover a OpenRouter** del gateway sigue vigente y aplica igual a STRATA
+> (ver [`docs/strata-local-stack.md`](strata-local-stack.md)).
+
 ## Qué es
 
 Cómo se comporta la pila de inferencia local (`llama-swap` + `llama-server` sirviendo `qwen4`) cuando se satura, y cómo `llm-gateway` la complementa con **failover** a OpenRouter. Es la referencia del ajuste que evita que las peticiones se encolen sin fin y agoten los timeouts de cliente.
