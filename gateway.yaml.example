@@ -31,6 +31,81 @@ route:
         model: "qwen/qwen3-8b"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 30000
+  # --- Pila local sobre STRATA (issue #120) ---------------------------------
+  # El backend de inferencia local es **STRATA** (`strata-qwen4.service`),
+  # OpenAI-compatible en `http://127.0.0.1:8082/v1`, que sirve
+  # `qwen4-35b-a3b-ud-q4_k_xl` con 262144 tokens de contexto. Sustituye a la
+  # pila `llama-swap`/`llama-server` en el puerto de llama-swap, ya retirada.
+  # Ver docs/strata-local-stack.md.
+  - name: local-qwen4
+    backend:
+      - kind: static
+        base_url: "http://127.0.0.1:8082/v1"
+        model: "qwen4-35b-a3b-ud-q4_k_xl"
+        timeout_ms: 600000
+      - kind: static
+        base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  # Rutas `local-*` que antes apuntaban a llama-swap y que se conservan
+  # —por tener consumidores externos— convertidas a **solo-cloud** (decisión
+  # 0.3 del change `switch-local-backend-to-strata`). `nemotron-local`, antes sin
+  # fallback, también pasa a incluir respaldo cloud.
+  - name: local-fast
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-nemotron
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: nemotron-local
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-writer
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-coder
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-deepseek
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-agent
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-dime
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
+  - name: local-oneshot
+    backend:
+      - base_url: "https://openrouter.ai/api/v1"
+        model: "deepseek/deepseek-v4.1-flash"
+        api_key_env: "OPENROUTER_API_KEY"
+        timeout_ms: 120000
   # Rutas dinámicas de modelos por perfil. El backend `kind: openrouter_free`
   # descubre el catálogo free (GET /models), clasifica los modelos con
   # tool-calling para el `profile` y los usa como cadena de candidatos con
