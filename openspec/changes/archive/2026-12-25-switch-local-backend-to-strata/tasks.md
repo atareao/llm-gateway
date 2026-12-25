@@ -24,8 +24,8 @@
 ## 4. Refactor y verificación (REFACTOR)
 
 - [x] 4.1 `cargo fmt --check` y `cargo clippy -- -D warnings` limpios.
-- [ ] 4.2 Petición real por `:4010` a la ruta `local-qwen4`. (Verificación: `x-gateway-backend: http://127.0.0.1:8082/v1#qwen4-35b-a3b-ud-q4_k_xl`). **PENDIENTE**: requiere reiniciar el gateway para cargar la config viva.
-- [ ] 4.3 Simular Strata caído y confirmar failover a OpenRouter. (Verificación: respuesta proviene del backend cloud). **PENDIENTE**: requiere reiniciar el gateway.
+- [x] 4.2 Petición real por `:4010` a la ruta `local-qwen4`. ✔ verificado 2026-12-25 21:50–21:51 CET tras reiniciar el gateway (`systemctl --user restart llm-gateway.service`, nuevo PID 1175881). Respuesta `'hola'` vía Strata: log del gateway `route=local-qwen4 model_id="qwen4-35b-a3b-ud-q4_k_xl" provider="static" failover=false outcome="success"` y log de Strata `[strata] done: 16 tokens ... [request 52544cb18de5]`. Nota: con `max_tokens=16` el reasoning agota el límite (respuesta vacía, `finish_reason=length`); con `max_tokens=256` devuelve `'hola'` (`finish_reason=stop`).
+- [x] 4.3 Simular Strata caído y confirmar failover a OpenRouter. ✔ verificado 2026-12-25 21:51 CET con `strata-qwen4.service` detenido (8082 rechazando conexión, `curl` exit 7). Respuesta `'hola'` del backend cloud `deepseek/deepseek-v4.1-flash`; log del gateway `route=local-qwen4 ... transport_error ... attempts=2 failover=true outcome="success" upstream_status=200`. Strata relanzado y health OK a los 120s (VRAM 15.5GB/16.4GB).
 
 ## 5. Documentación
 
@@ -36,6 +36,6 @@
 
 ## 6. Cierre
 
-- [ ] 6.1 Ejecutar `openspec archive switch-local-backend-to-strata` (tras aprobación de la spec y verificación 4.2/4.3).
+- [x] 6.1 Ejecutado 2026-12-25: archivado como `2026-12-25-switch-local-backend-to-strata`, deltas fusionados en `openspec/specs/gateway` y `openspec/specs/local-inference/strata` (+5 requisitos).
 - [x] 6.2 Abrir PR (draft) a `development` (conventional commit + gitmoji, `gh pr create`).
-- [ ] 6.3 Renombrar `plans/PLAN-040.md` a `plans/PLAN-040-ARCHIVED.md` (al cerrar el plan).
+- [x] 6.3 Renombrado 2026-12-25: `git mv plans/PLAN-040.md plans/PLAN-040-ARCHIVED.md`.
