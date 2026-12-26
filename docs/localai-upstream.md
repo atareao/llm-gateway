@@ -30,7 +30,7 @@ route:
         timeout_ms: 120000
 ```
 
-La ruta incorpora `warmup` (interval 240 s, timeout 300 s): mantiene el modelo residente en LocalAI enviando una petición periódica, de modo que la siguiente consulta no paga el cold start (~6 s). El intervalo es inferior al watchdog de inactividad de LocalAI (5 min).
+Nota (2026-12-26, issue #122): el bloque `warmup` se retiró como residuo porque LocalAI ya no está instalado en el host actual. La ruta `localai` depende siempre del fallback OpenRouter.
 
 ## Variables / configuración
 
@@ -52,5 +52,5 @@ La ruta incorpora `warmup` (interval 240 s, timeout 300 s): mantiene el modelo r
 ## Decisiones y follow-ups
 
 - Decisión: ruta dedicada, no intermedia (VRAM).
-- Follow-up: warmup/keep-alive de LocalAI si molesta el cold start (~20 s).
+- ~~Follow-up: warmup/keep-alive de LocalAI si molesta el cold start (~20 s).~~ Superado: retirado con la limpieza del residuo `warmup` (issue #122, 2026-12-26); LocalAI ya no existe en el host.
 - Trampa conocida: LocalAI mantiene modelos residentes hasta que actúa su watchdog (5m); con contexto 32k solo cabe un modelo pesado a la vez.
