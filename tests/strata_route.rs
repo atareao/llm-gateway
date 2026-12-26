@@ -26,14 +26,11 @@ route:
         timeout_ms: 120000
 "#;
 
-/// Rutas que apuntaban a llama-swap y que, por tener consumidores externos
-/// (decisión 0.3), se conservan convertidas a solo-cloud.
-const CLOUD_ONLY_LOCAL_ROUTES: [&str; 8] = [
-    "local-fast",
-    "local-nemotron",
+/// Rutas `local-*` que conservan nombre y apuntan a Strata (:8082) como
+/// primario, con fallback OpenRouter (decisión de consolidación, issue #125).
+const LOCAL_STRATA_ROUTES: [&str; 5] = [
     "local-writer",
     "local-coder",
-    "local-deepseek",
     "local-agent",
     "local-dime",
     "local-oneshot",
@@ -139,62 +136,62 @@ fn example_declares_no_llama_swap_backend() {
     }
 }
 
-/// Scenario: Ruta local convertida a solo-cloud.
+/// Scenario: Las rutas `local-*` consolidadas usan Strata como primario.
 ///
-/// Las rutas que apuntaban a `:9292` tienen consumidores externos (decisión
-/// 0.3), así que se conservan por nombre y quedan con backends solo-cloud.
+/// Cada ruta conservada (issue #125) apunta a Strata (:8082) con el modelo
+/// servido localmente y mantiene un backend OpenRouter de respaldo.
 #[test]
-fn example_local_routes_are_cloud_only() {
+fn example_local_routes_use_strata_primary() {
     let config = load_example();
 
-    for name in CLOUD_ONLY_LOCAL_ROUTES {
+    for name in LOCAL_STRATA_ROUTES {
         let route = config
             .route
             .iter()
             .find(|route| route.name == name)
-            .unwrap_or_else(|| panic!("falta la ruta '{name}' convertida a solo-cloud"));
+            .unwrap_or_else(|| panic!("falta la ruta '{name}' en gateway.yaml.example"));
 
         assert!(
             !route.backend.is_empty(),
             "la ruta '{name}' no puede quedarse sin backends"
         );
-        for backend in &route.backend {
-            assert!(
-                backend.base_url.starts_with("https://"),
-                "la ruta '{name}' conserva un backend local '{}'",
-                backend.base_url
-            );
-        }
+
+        let primary = &route.backend[0];
+        assert_eq!(
+            primary.base_url, STRATA_BASE_URL,
+            "el backend primario de la ruta '{name}' debe apuntar a Strata"
+        );
+        assert_eq!(
+            primary.model.as_deref(),
+            Some(STRATA_MODEL),
+            "el modelo primario de la ruta '{name}' debe ser el servido por Strata"
+        );
+
+        assert!(
+            route
+                .backend
+                .iter()
+                .any(|backend| backend.base_url.starts_with("https://openrouter.ai")),
+            "la ruta '{name}' debe conservar un backend OpenRouter de respaldo"
+        );
     }
 }
 
-/// Scenario: Cobertura de `nemotron-local`.
-///
-/// La spec admite eliminarla o dotarla de respaldo cloud; la decisión 0.3 la
-/// conserva por nombre y la convierte a solo-cloud, así que debe existir con al
-/// menos un backend cloud y sin ningún backend llama-swap.
+/// Scenario: Las rutas retiradas en la consolidación (issue #125) no existen.
 #[test]
-fn example_nemotron_local_has_cloud_backend() {
+fn example_removed_routes_absent() {
     let config = load_example();
 
-    let route = config
-        .route
-        .iter()
-        .find(|route| route.name == "nemotron-local")
-        .expect("nemotron-local debe existir (decisión 0.3: solo-cloud)");
-
-    assert!(
-        route
-            .backend
-            .iter()
-            .all(|backend| !backend.base_url.contains(LLAMA_SWAP_HOST)),
-        "nemotron-local no puede conservar un backend llama-swap"
-    );
-    assert!(
-        route
-            .backend
-            .iter()
-            .any(|backend| backend.base_url.starts_with("https://openrouter.ai")),
-        "nemotron-local debe incluir al menos un backend cloud de respaldo"
-    );
+    for name in [
+        "local-fast",
+        "local-nemotron",
+        "nemotron-local",
+        "local-deepseek",
+        "localai",
+    ] {
+        assert!(
+            !config.route.iter().any(|route| route.name == name),
+            "la ruta retirada '{name}' no debe seguir en gateway.yaml.example"
+        );
+    }
 }

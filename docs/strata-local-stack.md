@@ -88,8 +88,8 @@ flowchart LR
 ## Retirada de llama-swap
 
 STRATA sustituye a `llama-swap` como **único** backend de chat local. Las rutas
-`local-*` que apuntaban a `127.0.0.1:9292` se retiraron o se convirtieron a
-**solo-cloud** (decisión 0.3, ver [`docs/llama-swap-local-stack.md`](llama-swap-local-stack.md)).
+`local-*` que apuntaban a `127.0.0.1:9292` se retiraron o se consolidaron sobre
+STRATA (issue #125; ver [`docs/llama-swap-local-stack.md`](llama-swap-local-stack.md)).
 
 ## Diff de la config viva (`~/.config/opencode/gateway.yaml`)
 
@@ -98,17 +98,17 @@ Backup previo: `~/.config/opencode/gateway.yaml.bak-20261225`.
 | Ruta | Antes | Después |
 |---|---|---|
 | `local-qwen4` | `:9292/v1` (`qwen4`, timeout 600 s, `warmup`) + OpenRouter | **`:8082/v1`** (`qwen4-35b-a3b-ud-q4_k_xl`, timeout 600 s) + OpenRouter |
-| `local-fast` | `:9292/v1` (`llama3.2:3b`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `local-nemotron` | `:9292/v1` (`nemotron-3.5-bolt:e4b`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `nemotron-local` | `:9292/v1` (`nemotron-3.5-bolt:e4b`), **sin fallback** | **solo-cloud** (OpenRouter) |
-| `local-writer` | `:9292/v1` (`qwen3:8b-nothink`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `local-coder` | `:9292/v1` (`qwen2.5-coder:7b`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `local-deepseek` | `:9292/v1` (`qwen3:8b-nothink`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `local-agent` | `:9292/v1` (`qwen3:8b-nothink`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `local-dime` | `:9292/v1` (`gemma3:4b`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `local-oneshot` | `:9292/v1` (`gemma3:4b`) + OpenRouter | **solo-cloud** (OpenRouter) |
+| `local-writer` | `:9292/v1` (`qwen3:8b-nothink`) + OpenRouter | **`:8082/v1`** (`qwen4-35b-a3b-ud-q4_k_xl`) + OpenRouter — **local + fallback** |
+| `local-coder` | `:9292/v1` (`qwen2.5-coder:7b`) + OpenRouter | **`:8082/v1`** (`qwen4-35b-a3b-ud-q4_k_xl`) + OpenRouter — **local + fallback** |
+| `local-agent` | `:9292/v1` (`qwen3:8b-nothink`) + OpenRouter | **`:8082/v1`** (`qwen4-35b-a3b-ud-q4_k_xl`) + OpenRouter — **local + fallback** |
+| `local-dime` | `:9292/v1` (`gemma3:4b`) + OpenRouter | **`:8082/v1`** (`qwen4-35b-a3b-ud-q4_k_xl`) + OpenRouter — **local + fallback** |
+| `local-oneshot` | `:9292/v1` (`gemma3:4b`) + OpenRouter | **`:8082/v1`** (`qwen4-35b-a3b-ud-q4_k_xl`) + OpenRouter — **local + fallback** |
 Nota: la ruta `localai` (`:9090`, LocalAI) se eliminó el 2026-12-26 (issue #124)
 porque LocalAI no está instalada en el host.
+Nota (2026-12-26, issue #125): `local-fast`, `local-nemotron`, `nemotron-local` y
+`local-deepseek` se **retiraron** del example; las cinco `local-*` restantes se
+consolidaron sobre Strata `:8082/v1` con fallback OpenRouter, igual que
+`local-qwen4`.
 
 Ninguna ruta queda apuntando a `127.0.0.1:9292`. La config viva **no está
 versionada**: el cambio real se aplica a mano (el `gateway.yaml.example` del repo es
