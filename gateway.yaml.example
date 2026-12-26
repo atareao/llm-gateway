@@ -34,61 +34,62 @@ route:
         model: "deepseek/deepseek-v4.1-flash"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 120000
-  # Rutas `local-*` que antes apuntaban a llama-swap y que se conservan
-  # —por tener consumidores externos— convertidas a **solo-cloud** (decisión
-  # 0.3 del change `switch-local-backend-to-strata`). `nemotron-local`, antes sin
-  # fallback, también pasa a incluir respaldo cloud.
-  - name: local-fast
-    backend:
-      - base_url: "https://openrouter.ai/api/v1"
-        model: "deepseek/deepseek-v4.1-flash"
-        api_key_env: "OPENROUTER_API_KEY"
-        timeout_ms: 120000
-  - name: local-nemotron
-    backend:
-      - base_url: "https://openrouter.ai/api/v1"
-        model: "deepseek/deepseek-v4.1-flash"
-        api_key_env: "OPENROUTER_API_KEY"
-        timeout_ms: 120000
-  - name: nemotron-local
-    backend:
-      - base_url: "https://openrouter.ai/api/v1"
-        model: "deepseek/deepseek-v4.1-flash"
-        api_key_env: "OPENROUTER_API_KEY"
-        timeout_ms: 120000
+  # Rutas `local-*` consolidadas sobre Strata (issue #125): todas —`local-qwen4`
+  # y las cinco restantes— usan Strata `:8082` como primario con fallback
+  # OpenRouter. `local-fast`, `local-nemotron`, `nemotron-local` y
+  # `local-deepseek` se retiraron (sin consumidores activos).
   - name: local-writer
     backend:
-      - base_url: "https://openrouter.ai/api/v1"
+      - kind: static
+        base_url: "http://127.0.0.1:8082/v1"
+        model: "qwen4-35b-a3b-ud-q4_k_xl"
+        timeout_ms: 600000
+      - kind: static
+        base_url: "https://openrouter.ai/api/v1"
         model: "deepseek/deepseek-v4.1-flash"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 120000
   - name: local-coder
     backend:
-      - base_url: "https://openrouter.ai/api/v1"
-        model: "deepseek/deepseek-v4.1-flash"
-        api_key_env: "OPENROUTER_API_KEY"
-        timeout_ms: 120000
-  - name: local-deepseek
-    backend:
-      - base_url: "https://openrouter.ai/api/v1"
+      - kind: static
+        base_url: "http://127.0.0.1:8082/v1"
+        model: "qwen4-35b-a3b-ud-q4_k_xl"
+        timeout_ms: 600000
+      - kind: static
+        base_url: "https://openrouter.ai/api/v1"
         model: "deepseek/deepseek-v4.1-flash"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 120000
   - name: local-agent
     backend:
-      - base_url: "https://openrouter.ai/api/v1"
+      - kind: static
+        base_url: "http://127.0.0.1:8082/v1"
+        model: "qwen4-35b-a3b-ud-q4_k_xl"
+        timeout_ms: 600000
+      - kind: static
+        base_url: "https://openrouter.ai/api/v1"
         model: "deepseek/deepseek-v4.1-flash"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 120000
   - name: local-dime
     backend:
-      - base_url: "https://openrouter.ai/api/v1"
+      - kind: static
+        base_url: "http://127.0.0.1:8082/v1"
+        model: "qwen4-35b-a3b-ud-q4_k_xl"
+        timeout_ms: 600000
+      - kind: static
+        base_url: "https://openrouter.ai/api/v1"
         model: "deepseek/deepseek-v4.1-flash"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 120000
   - name: local-oneshot
     backend:
-      - base_url: "https://openrouter.ai/api/v1"
+      - kind: static
+        base_url: "http://127.0.0.1:8082/v1"
+        model: "qwen4-35b-a3b-ud-q4_k_xl"
+        timeout_ms: 600000
+      - kind: static
+        base_url: "https://openrouter.ai/api/v1"
         model: "deepseek/deepseek-v4.1-flash"
         api_key_env: "OPENROUTER_API_KEY"
         timeout_ms: 120000
