@@ -107,7 +107,8 @@ Backup previo: `~/.config/opencode/gateway.yaml.bak-20261225`.
 | `local-agent` | `:9292/v1` (`qwen3:8b-nothink`) + OpenRouter | **solo-cloud** (OpenRouter) |
 | `local-dime` | `:9292/v1` (`gemma3:4b`) + OpenRouter | **solo-cloud** (OpenRouter) |
 | `local-oneshot` | `:9292/v1` (`gemma3:4b`) + OpenRouter | **solo-cloud** (OpenRouter) |
-| `localai` | `:9090/v1` + OpenRouter | **intacta** |
+Nota: la ruta `localai` (`:9090`, LocalAI) se eliminó el 2026-12-26 (issue #124)
+porque LocalAI no está instalada en el host.
 
 Ninguna ruta queda apuntando a `127.0.0.1:9292`. La config viva **no está
 versionada**: el cambio real se aplica a mano (el `gateway.yaml.example` del repo es
