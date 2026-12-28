@@ -2,6 +2,10 @@
 
 **Issue:** atareao/llm-gateway#120 · **Plan:** `plans/PLAN-040.md` · **Change OpenSpec:** `switch-local-backend-to-strata` · **Sustituye a:** [`docs/llama-swap-local-stack.md`](llama-swap-local-stack.md)
 
+> **Nota (2026-12-28, issue #128):** se evaluó sustituir STRATA por PolyStrata y **no se
+> conmutó** (NO-GO: prefill 16–25 % peor). Esta pila sigue vigente. Ver
+> [`docs/polystrata-local-stack.md`](polystrata-local-stack.md).
+
 ## Qué es
 
 El backend de inferencia local del gateway es **STRATA**, un motor propio C++/CUDA
